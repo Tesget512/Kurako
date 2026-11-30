@@ -128,6 +128,17 @@ Future<void> main() async {
   rust.setBangumiMirror(enabled: false);
   BangumiMirrorService.instance.bindBackend(
     BangumiMirrorBackend(
+      discover: () async {
+        final discovery = await mirror.discoverBangumiMirror();
+        return BangumiMirrorDiscovery(
+          siteOrigin: discovery.siteOrigin,
+          apiOrigin: discovery.apiOrigin,
+          apiHost: discovery.apiHost,
+          imageUrl: discovery.imageUrl,
+          imageHost: discovery.imageHost,
+          requiresVerification: discovery.requiresVerification,
+        );
+      },
       configure:
           ({required apiCookie, required imageCookie, required userAgent}) =>
               mirror.configureBangumiMirrorVerification(

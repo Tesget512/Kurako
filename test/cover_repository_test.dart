@@ -12,7 +12,7 @@ final png = base64Decode(
   'iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAEklEQVR4nGP4z8DAAMIM/4EAAB/uBfsL2WiLAAAAAElFTkSuQmCC',
 );
 const official = 'https://lain.bgm.tv/pic/cover/l/test.jpg';
-const mirror = 'https://lain.bangumi.lat/pic/cover/l/test.jpg';
+const mirror = 'https://lain.bgm.lat/pic/cover/l/test.jpg';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -21,6 +21,14 @@ void main() {
     SharedPreferences.setMockInitialValues({});
     BangumiMirrorService.instance.bindBackend(
       BangumiMirrorBackend(
+        discover: () async => const BangumiMirrorDiscovery(
+          siteOrigin: 'https://bgm.lat',
+          apiOrigin: 'https://api.bgm.lat',
+          apiHost: 'api.bgm.lat',
+          imageUrl: mirror,
+          imageHost: 'lain.bgm.lat',
+          requiresVerification: false,
+        ),
         configure: ({
           required apiCookie,
           required imageCookie,

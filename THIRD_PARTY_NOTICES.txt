@@ -27,7 +27,7 @@ Services and design references
 - Bangumi API and metadata service
   https://bangumi.github.io/api/
 - Mirrox by sakurairo - MIT License; community-maintained Bangumi reverse proxy
-  https://bangumi.lat
+  https://bgm.lat
 - Kazumi - GPL-3.0 License; detail-page layout reference
   https://github.com/Predidit/Kazumi
 

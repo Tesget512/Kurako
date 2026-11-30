@@ -1,12 +1,17 @@
 import 'dart:async';
+import 'dart:io';
 
 import 'package:material_ui/material_ui.dart';
+import 'package:flutter_markdown_plus/flutter_markdown_plus.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:kurako/src/pages/about_page.dart';
 import 'package:kurako/src/services/app_update.dart';
+import 'package:kurako/src/services/app_update_download.dart';
 import 'package:kurako/src/state/update_provider.dart';
 import 'package:kurako/src/widgets/update_banner.dart';
+import 'package:kurako/src/widgets/update_download_dialog.dart';
+import 'package:kurako/src/widgets/update_notes_markdown.dart';
 import 'package:package_info_plus/package_info_plus.dart';
 
 AppUpdateRelease release([String tag = 'v1.2.0']) => AppUpdateRelease(
@@ -648,6 +653,84 @@ void main() {
     },
   );
 
+  testWidgets('update notes render Markdown instead of raw source', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(320, 640);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    const markdown = '''
+# 更新内容
+
+- **重点修复**
+- [发布页面](https://github.com/Tesget512/Kurako/releases)
+- ![local](file:///etc/passwd)
+''';
+    final release = AppUpdateRelease(
+      tagName: 'v1.2.3',
+      htmlUrl: 'https://github.com/Tesget512/Kurako/releases/tag/v1.2.3',
+      name: 'Kurako v1.2.3',
+      notes: markdown,
+    );
+    final container = ProviderContainer(
+      overrides: [
+        appUpdateServiceProvider.overrideWithValue(
+          service(fetch: () async => release),
+        ),
+      ],
+    );
+    addTearDown(container.dispose);
+    await tester.pumpWidget(
+      UncontrolledProviderScope(
+        container: container,
+        child: MaterialApp(
+          navigatorKey: updateNavigatorKey,
+          builder: bannerBuilder,
+          home: const Scaffold(body: Text('app content')),
+        ),
+      ),
+    );
+    await container.read(updateCheckProvider.notifier).checkAtStartup();
+    await tester.pumpAndSettle();
+
+    expect(find.byType(MarkdownBody), findsOneWidget);
+    expect(find.text('更新内容', findRichText: true), findsOneWidget);
+    expect(find.text('重点修复', findRichText: true), findsOneWidget);
+    expect(
+      find.descendant(
+        of: find.byType(MarkdownBody),
+        matching: find.text('发布页面', findRichText: true),
+      ),
+      findsOneWidget,
+    );
+    expect(find.text('# 更新内容', findRichText: true), findsNothing);
+    expect(find.textContaining('**重点修复**'), findsNothing);
+    expect(find.text('local'), findsOneWidget);
+    expect(find.byType(Image), findsNothing);
+  });
+
+  test('Markdown update links allow only external HTTP(S)', () {
+    expect(
+      isAllowedUpdateMarkdownLink(
+        Uri.parse('https://github.com/Tesget512/Kurako'),
+      ),
+      true,
+    );
+    expect(
+      isAllowedUpdateMarkdownLink(Uri.parse('http://example.com/release')),
+      true,
+    );
+    for (final uri in [
+      Uri.parse('javascript:alert(1)'),
+      Uri.parse('file:///tmp/release'),
+      Uri.parse('mailto:test@example.com'),
+      Uri.parse('kurako://oauth/callback'),
+    ]) {
+      expect(isAllowedUpdateMarkdownLink(uri), false, reason: '$uri');
+    }
+  });
+
   testWidgets('320 wide overlay does not resize navigator or block body', (
     tester,
   ) async {
@@ -733,6 +816,32 @@ void main() {
   });
 
   test(
+    'filesystem download failures identify the download directory',
+    () async {
+      final container = ProviderContainer(
+        overrides: [
+          updateDownloadProvider.overrideWith(
+            () => UpdateDownloadNotifier(_FailingDownloader()),
+          ),
+        ],
+      );
+      addTearDown(container.dispose);
+      final update = releaseWithAssets([
+        asset('Kurako-macOS-1.2.0-universal.dmg'),
+      ]);
+
+      await container
+          .read(updateDownloadProvider.notifier)
+          .start(update, update.assets.single);
+
+      final message = container.read(updateDownloadProvider).message!;
+      expect(message, contains('无法写入更新下载目录'));
+      expect(message, isNot(contains('网络')));
+      expect(message, isNot(contains('代理')));
+    },
+  );
+
+  test(
     'a rate-limited check is reported as a quota limit, not a network fault',
     () {
       final limited = updateFailureMessage(
@@ -787,6 +896,21 @@ void main() {
       isFalse,
     );
   });
+}
+
+class _FailingDownloader extends AppUpdateDownloader {
+  @override
+  Future<String> download({
+    required AppUpdateRelease release,
+    required AppUpdateAsset asset,
+    required UpdateDownloadOperation operation,
+    required void Function(int received, int total) onProgress,
+  }) async {
+    throw const FileSystemException(
+      'Operation not permitted',
+      '/Users/test/Downloads/Kurako Updates',
+    );
+  }
 }
 
 Widget bannerBuilder(BuildContext context, Widget? child) =>

@@ -1,6 +1,15 @@
 //! Local Anubis verification bridge. Never accepts or returns account tokens.
 use anyhow::Result;
 
+pub use crate::bangumi::MirrorDiscovery;
+
+/// Discover the current public mirror endpoints without sending credentials.
+/// The returned hosts remain candidates for verification; account traffic is
+/// still gated by API and image proof completion.
+pub async fn discover_bangumi_mirror() -> Result<MirrorDiscovery> {
+    crate::bangumi::discover_mirror().await
+}
+
 pub fn configure_bangumi_mirror_verification(
     api_cookie: String,
     image_cookie: String,

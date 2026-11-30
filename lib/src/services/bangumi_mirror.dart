@@ -6,27 +6,53 @@ import 'package:shared_preferences/shared_preferences.dart';
 import '../pages/bangumi_mirror_verification_page.dart';
 import 'bangumi_mirror_web_host.dart';
 
-const bangumiMirrorApiHost = 'api.bangumi.lat';
+const bangumiMirrorApiHost = 'api.bgm.lat';
 const bangumiMirrorProbeSubjectId = 541285;
 const bangumiMirrorApiProbe =
     'https://$bangumiMirrorApiHost/v0/subjects/$bangumiMirrorProbeSubjectId';
-const bangumiMirrorImageHost = 'lain.bangumi.lat';
+const bangumiMirrorImageHost = 'lain.bgm.lat';
 
 /// Browsable site of the reverse proxy. Only used for links the user opens in
 /// their own browser; the app never sends API requests or credentials here.
-const bangumiMirrorSiteHost = 'bangumi.lat';
+const bangumiMirrorSiteHost = 'bgm.lat';
 
 /// Subject page the user opens in a browser. Follows the reverse proxy switch
 /// so a user who cannot reach the official site is not sent back to it.
-Uri bangumiSubjectUri(int subjectId, {required bool mirror}) => Uri(
+Uri bangumiSubjectUri(
+  int subjectId, {
+  required bool mirror,
+  String siteHost = bangumiMirrorSiteHost,
+}) => Uri(
   scheme: 'https',
-  host: mirror ? bangumiMirrorSiteHost : 'bgm.tv',
+  host: mirror ? siteHost : 'bgm.tv',
   path: '/subject/$subjectId',
 );
 const bangumiMirrorFailureMessage =
     '反向代理验证已失效或请求被拦截。请重新验证，或关闭反向代理回退官方；'
     '请确保 WebView 与应用使用相同网络和代理出口，网络/IP 或 User-Agent 改变会使验证失效。'
-    '若浏览器直接访问 bangumi.lat 也异常，多为反向代理服务自身故障，可稍后重试或暂时回退官方。';
+    '若反向代理服务本身不可用，可稍后重试或暂时回退官方。';
+
+class BangumiMirrorDiscovery {
+  const BangumiMirrorDiscovery({
+    required this.siteOrigin,
+    required this.apiOrigin,
+    required this.apiHost,
+    required this.imageUrl,
+    required this.imageHost,
+    required this.requiresVerification,
+  });
+
+  final String siteOrigin;
+  final String apiOrigin;
+  final String apiHost;
+  final String? imageUrl;
+  final String? imageHost;
+  final bool requiresVerification;
+
+  Uri get apiProbeUri =>
+      Uri.parse(apiOrigin)
+          .replace(path: '/v0/subjects/$bangumiMirrorProbeSubjectId');
+}
 
 /// User-Agent used when probing the mirror directly, without a WebView.
 ///
@@ -76,7 +102,10 @@ class BangumiMirrorHostProof {
   });
 
   bool get valid =>
-      {bangumiMirrorApiHost, bangumiMirrorImageHost}.contains(host) &&
+      validForHosts({bangumiMirrorApiHost, bangumiMirrorImageHost});
+
+  bool validForHosts(Set<String> allowedHosts) =>
+      allowedHosts.contains(host) &&
       userAgent.trim().isNotEmpty &&
       userAgent.length <= 2048 &&
       !userAgent.contains(RegExp(r'[\r\n]')) &&
@@ -123,22 +152,19 @@ bool isAllowedAnubisCookieHeader(String header) {
 
 /// Exact URI authority matching prevents rewriting hosts in query strings,
 /// filenames, credentials, or lookalike domains.
-String normalizeBangumiCoverUrl(String raw, {required bool mirror}) {
+String normalizeBangumiCoverUrl(
+  String raw, {
+  required bool mirror,
+  String mirrorHost = bangumiMirrorImageHost,
+}) {
   final uri = Uri.tryParse(raw);
   if (uri == null || !{'http', 'https'}.contains(uri.scheme)) return raw;
   if (uri.userInfo.isNotEmpty || uri.hasPort) return raw;
-  if (!{
-    'lain.bgm.tv',
-    'bgmimg.anibt.net',
-    'lain.bangumi.lat',
-  }.contains(uri.host)) {
+  if (!{'lain.bgm.tv', 'bgmimg.anibt.net', mirrorHost}.contains(uri.host)) {
     return raw;
   }
   return uri
-      .replace(
-        scheme: 'https',
-        host: mirror ? bangumiMirrorImageHost : 'lain.bgm.tv',
-      )
+      .replace(scheme: 'https', host: mirror ? mirrorHost : 'lain.bgm.tv')
       .toString();
 }
 
@@ -151,6 +177,7 @@ typedef ConfigureMirrorProof = Future<void> Function({
 /// Main binds the FRB functions once after RustLib.init; this module never calls
 /// generated interfaces before that initialization or invokes OAuth endpoints.
 class BangumiMirrorBackend {
+  final Future<BangumiMirrorDiscovery> Function() discover;
   final ConfigureMirrorProof configure;
   final Future<String> Function() probeApi;
   final Future<void> Function(String imageUrl) probeImage;
@@ -158,6 +185,7 @@ class BangumiMirrorBackend {
   final Future<void> Function() clear;
 
   const BangumiMirrorBackend({
+    required this.discover,
     required this.configure,
     required this.probeApi,
     required this.probeImage,
@@ -184,10 +212,20 @@ class BangumiMirrorService extends ChangeNotifier {
   bool _busy = false;
   String? _message;
   int _epoch = 0;
+  String _siteOrigin = 'https://$bangumiMirrorSiteHost';
+  String _apiOrigin = 'https://$bangumiMirrorApiHost';
+  String _apiHost = bangumiMirrorApiHost;
+  String _imageHost = bangumiMirrorImageHost;
 
   bool get enabled => _enabled;
   bool get busy => _busy;
   String? get message => _message;
+  String get siteHost => Uri.parse(_siteOrigin).host;
+  String get apiHost => _apiHost;
+  String get imageHost => _imageHost;
+  Uri get apiProbeUri =>
+      Uri.parse(_apiOrigin)
+          .replace(path: '/v0/subjects/$bangumiMirrorProbeSubjectId');
 
   void bindBackend(BangumiMirrorBackend backend) => _backend = backend;
 
@@ -197,15 +235,48 @@ class BangumiMirrorService extends ChangeNotifier {
   Future<SharedPreferences> get _prefs async =>
       _preferences ??= await SharedPreferences.getInstance();
 
+  void _applyDiscovery(BangumiMirrorDiscovery discovery) {
+    final site = Uri.tryParse(discovery.siteOrigin);
+    final api = Uri.tryParse(discovery.apiOrigin);
+    final image = discovery.imageUrl == null
+        ? null
+        : Uri.tryParse(discovery.imageUrl!);
+    if (site == null ||
+        site.scheme != 'https' ||
+        site.host.isEmpty ||
+        site.userInfo.isNotEmpty ||
+        site.hasPort ||
+        api == null ||
+        api.scheme != 'https' ||
+        api.host.isEmpty ||
+        api.userInfo.isNotEmpty ||
+        api.hasPort ||
+        api.host != discovery.apiHost ||
+        (image != null &&
+            (image.scheme != 'https' ||
+                image.host.isEmpty ||
+                image.userInfo.isNotEmpty ||
+                image.hasPort ||
+                image.host != discovery.imageHost))) {
+      throw const BangumiMirrorException('反向代理返回了无效的域名信息，请稍后重新验证。');
+    }
+    _siteOrigin = discovery.siteOrigin;
+    _apiOrigin = discovery.apiOrigin;
+    _apiHost = discovery.apiHost;
+    if (discovery.imageHost != null) {
+      _imageHost = discovery.imageHost!;
+    }
+  }
+
   Future<void> _configure(
     BangumiMirrorHostProof api,
     BangumiMirrorHostProof? image,
   ) async {
-    if (!api.valid ||
-        api.host != bangumiMirrorApiHost ||
+    if (!api.validForHosts({_apiHost}) ||
+        api.host != _apiHost ||
         (image != null &&
-            (!image.valid ||
-                image.host != bangumiMirrorImageHost ||
+            (!image.validForHosts({_imageHost}) ||
+                image.host != _imageHost ||
                 image.userAgent != api.userAgent))) {
       throw const BangumiMirrorException('无法读取有效且一致的反向代理验证凭据，请重新验证。');
     }
@@ -230,19 +301,41 @@ class BangumiMirrorService extends ChangeNotifier {
         await (await _prefs).setBool('bangumi_mirror', false);
         return false;
       }
+      final discovery = await _bound.discover();
+      _applyDiscovery(discovery);
       final raw = (await _prefs).getString(proofPreferenceKey);
       if (raw == null) throw const BangumiMirrorException('启用反向代理前需要在应用内完成验证。');
       final payload = jsonDecode(raw) as Map<String, dynamic>;
-      final api = BangumiMirrorHostProof.fromJson(
+      var api = BangumiMirrorHostProof.fromJson(
         payload['api'] as Map<String, dynamic>,
       );
-      final image = BangumiMirrorHostProof.fromJson(
+      var image = BangumiMirrorHostProof.fromJson(
         payload['image'] as Map<String, dynamic>,
       );
+      if (api.host != _apiHost || image.host != _imageHost) {
+        if (discovery.requiresVerification || discovery.imageUrl == null) {
+          throw const BangumiMirrorException(
+            '反向代理域名已更新，请重新验证后再开启；旧域名的验证凭据不会发送到新域名。',
+          );
+        }
+        api = BangumiMirrorHostProof.direct(_apiHost);
+        image = BangumiMirrorHostProof.direct(_imageHost);
+      }
       await _configure(api, image);
       final imageUrl = await _bound.probeApi();
+      final probedImageHost = Uri.tryParse(imageUrl)?.host;
+      if (probedImageHost == null || probedImageHost != _imageHost) {
+        throw const BangumiMirrorException('反向代理封面域名与发现结果不一致，请重新验证。');
+      }
       await _bound.probeImage(imageUrl);
       if (epoch != _epoch) return false;
+      final savedProof = await (await _prefs).setString(
+        proofPreferenceKey,
+        jsonEncode({'api': api.toJson(), 'image': image.toJson()}),
+      );
+      if (!savedProof) {
+        throw const BangumiMirrorException('无法保存反向代理验证，已回退官方。');
+      }
       await _bound.setEnabled(true);
       if (epoch != _epoch) {
         await _reset();
@@ -290,13 +383,22 @@ class BangumiMirrorService extends ChangeNotifier {
     notifyListeners();
     try {
       await _reset();
-      final api = BangumiMirrorHostProof.direct(bangumiMirrorApiHost);
-      final image = BangumiMirrorHostProof.direct(bangumiMirrorImageHost);
+      final discovery = await _bound.discover();
+      _applyDiscovery(discovery);
+      if (discovery.requiresVerification || discovery.imageUrl == null) {
+        return false;
+      }
+      final api = BangumiMirrorHostProof.direct(_apiHost);
+      final image = BangumiMirrorHostProof.direct(_imageHost);
       await _configure(api, image);
       final imageUrl = await _bound.probeApi();
       if (epoch != _epoch) {
         await _reset();
         return false;
+      }
+      final probedImageHost = Uri.tryParse(imageUrl)?.host;
+      if (probedImageHost == null || probedImageHost != _imageHost) {
+        throw const BangumiMirrorException('反向代理封面域名与发现结果不一致，请重新验证。');
       }
       await _bound.probeImage(imageUrl);
       if (epoch != _epoch) {
@@ -355,10 +457,18 @@ class BangumiMirrorService extends ChangeNotifier {
     try {
       await _reset();
       if (!context.mounted) return false;
+      final discovery = await _bound.discover();
+      _applyDiscovery(discovery);
+      if (!context.mounted) return false;
       final result = await Navigator.of(context).push<bool>(
         MaterialPageRoute(
           builder: (_) => BangumiMirrorVerificationPage(
             hostFactory: hostFactory,
+            apiProbeUri: apiProbeUri,
+            allowedHosts: {
+              _apiHost,
+              if (discovery.imageHost != null) discovery.imageHost!,
+            },
             onApiProof: (api) async {
               if (epoch != _epoch) {
                 throw const BangumiMirrorException('反向代理验证已取消。');
@@ -368,6 +478,11 @@ class BangumiMirrorService extends ChangeNotifier {
               if (epoch != _epoch) {
                 throw const BangumiMirrorException('反向代理验证已取消。');
               }
+              final imageHost = Uri.tryParse(imageUrl)?.host;
+              if (imageHost == null) {
+                throw const BangumiMirrorException('API 未返回有效封面地址，请重新验证。');
+              }
+              _imageHost = imageHost;
               _apiProof = api;
               return imageUrl;
             },
@@ -450,6 +565,10 @@ class BangumiMirrorService extends ChangeNotifier {
     _enabled = false;
     _apiProof = null;
     _imageProof = null;
+    _siteOrigin = 'https://$bangumiMirrorSiteHost';
+    _apiOrigin = 'https://$bangumiMirrorApiHost';
+    _apiHost = bangumiMirrorApiHost;
+    _imageHost = bangumiMirrorImageHost;
     // Turn off Rust before disk I/O; storage failure must not leave requests
     // using mirror credentials while the UI says disabled.
     await _bound.setEnabled(false);
@@ -470,11 +589,11 @@ class BangumiMirrorService extends ChangeNotifier {
     final proof = _imageProof;
     if (!_enabled ||
         uri?.scheme != 'https' ||
-        uri?.host != bangumiMirrorImageHost ||
+        uri?.host != _imageHost ||
         uri!.userInfo.isNotEmpty ||
         uri.hasPort ||
         proof == null ||
-        !proof.valid) {
+        !proof.validForHosts({_imageHost})) {
       return const {'User-Agent': 'Kurako/1.0', 'Referer': 'https://bgm.tv/'};
     }
     return {

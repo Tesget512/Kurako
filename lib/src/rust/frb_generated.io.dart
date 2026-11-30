@@ -7,6 +7,7 @@ import 'api.dart';
 import 'api/mirror.dart';
 import 'api/update.dart';
 import 'api/watch.dart';
+import 'bangumi.dart';
 
 import 'dart:async';
 import 'dart:convert';
@@ -172,6 +173,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   List<WatchEntry> dco_decode_list_watch_entry(dynamic raw);
+
+  @protected
+  MirrorDiscovery dco_decode_mirror_discovery(dynamic raw);
 
   @protected
   OAuthResult dco_decode_o_auth_result(dynamic raw);
@@ -435,6 +439,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   List<WatchEntry> sse_decode_list_watch_entry(SseDeserializer deserializer);
+
+  @protected
+  MirrorDiscovery sse_decode_mirror_discovery(SseDeserializer deserializer);
 
   @protected
   OAuthResult sse_decode_o_auth_result(SseDeserializer deserializer);
@@ -762,6 +769,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   @protected
   void sse_encode_list_watch_entry(
     List<WatchEntry> self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_mirror_discovery(
+    MirrorDiscovery self,
     SseSerializer serializer,
   );
 

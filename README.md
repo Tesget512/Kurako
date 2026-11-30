@@ -91,7 +91,7 @@ Kurako 离不开以下开源项目与公共服务，感谢它们的维护者和�
 - [rusqlite](https://github.com/rusqlite/rusqlite)、[smb2](https://github.com/vdavid/smb2)、[reqwest](https://github.com/seanmonstar/reqwest) 与 [reqwest_dav](https://github.com/niuhuan/reqwest_dav)：本地数据库及 SMB/WebDAV 网络访问。
 - [chardetng](https://github.com/hsivonen/chardetng) 与 [encoding_rs](https://github.com/hsivonen/encoding_rs)：外挂字幕编码识别与转换。
 - [Bangumi API](https://bangumi.github.io/api/)：番剧资料、评分、收藏和剧集数据。
-- [Mirrox](https://bangumi.lat)（作者 sakurairo，MIT）：社区维护的 Bangumi 反向代理，为 API、封面和可选登录链路提供备用访问方式。
+- [Mirrox](https://bgm.lat)（作者 sakurairo，MIT）：社区维护的 Bangumi 反向代理，为 API、封面和可选登录链路提供备用访问方式。
 - [Kazumi](https://github.com/Predidit/Kazumi)：番剧详情页布局与交互参考。
 - [霞鹜文楷](https://github.com/lxgw/LxgwWenKai)：应用界面与字幕字体。
 

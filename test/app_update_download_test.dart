@@ -143,6 +143,14 @@ void main() {
 
   List<int> bytesOf(int length) => List<int>.generate(length, (i) => i % 251);
 
+  test('CDN candidates keep the required fallback order', () {
+    expect(updateDownloadCandidateUris(asset()).map((uri) => uri.toString()), [
+      'https://ghfast.top/https://github.com/Tesget512/Kurako/releases/download/v1.2.3/Kurako-Android-arm64-v8a-1.2.3-release.apk',
+      'https://gh-proxy.com/https://github.com/Tesget512/Kurako/releases/download/v1.2.3/Kurako-Android-arm64-v8a-1.2.3-release.apk',
+      'https://github.com/Tesget512/Kurako/releases/download/v1.2.3/Kurako-Android-arm64-v8a-1.2.3-release.apk',
+    ]);
+  });
+
   test(
     'downloads, verifies size and digest, then publishes the file',
     () async {
@@ -206,6 +214,82 @@ void main() {
           operation: UpdateDownloadOperation(),
           onProgress: (_, _) {},
         );
+    expect(await File(path).readAsBytes(), payload);
+  });
+
+  test('falls back from the first CDN to the second CDN', () async {
+    final payload = bytesOf(12);
+    final requested = <String>[];
+    final path =
+        await downloader((uri) async {
+          requested.add(uri.host);
+          if (uri.host == 'ghfast.top') {
+            return _FakeResponse(statusCode: 503);
+          }
+          return _FakeResponse(
+            statusCode: 200,
+            chunks: [payload],
+            contentLength: payload.length,
+          );
+        }).download(
+          release: releaseWith([asset()]),
+          asset: asset(),
+          operation: UpdateDownloadOperation(),
+          onProgress: (_, _) {},
+        );
+    expect(requested, ['ghfast.top', 'gh-proxy.com']);
+    expect(await File(path).readAsBytes(), payload);
+  });
+
+  test('falls back to the official URL after both CDNs fail', () async {
+    final payload = bytesOf(12);
+    final requested = <String>[];
+    final path =
+        await downloader((uri) async {
+          requested.add(uri.host);
+          if (uri.host != 'github.com') {
+            return _FakeResponse(statusCode: 502);
+          }
+          return _FakeResponse(
+            statusCode: 200,
+            chunks: [payload],
+            contentLength: payload.length,
+          );
+        }).download(
+          release: releaseWith([asset()]),
+          asset: asset(),
+          operation: UpdateDownloadOperation(),
+          onProgress: (_, _) {},
+        );
+    expect(requested, ['ghfast.top', 'gh-proxy.com', 'github.com']);
+    expect(await File(path).readAsBytes(), payload);
+  });
+
+  test('a digest mismatch on a CDN falls back to the official file', () async {
+    final payload = bytesOf(12);
+    final digest = 'sha256:${sha256.convert(payload)}';
+    final requested = <String>[];
+    final path =
+        await downloader((uri) async {
+          requested.add(uri.host);
+          final chunks = uri.host == 'github.com'
+              ? [payload]
+              : [
+                  bytesOf(11),
+                  const [99],
+                ];
+          return _FakeResponse(
+            statusCode: 200,
+            chunks: chunks,
+            contentLength: payload.length,
+          );
+        }).download(
+          release: releaseWith([asset(digest: digest)]),
+          asset: asset(digest: digest),
+          operation: UpdateDownloadOperation(),
+          onProgress: (_, _) {},
+        );
+    expect(requested, ['ghfast.top', 'gh-proxy.com', 'github.com']);
     expect(await File(path).readAsBytes(), payload);
   });
 
@@ -326,6 +410,31 @@ void main() {
     );
     expect(File('${dir.path}/$_assetName').existsSync(), isFalse);
     expect(dir.listSync().whereType<File>(), isEmpty);
+  });
+
+  test('cancellation never advances to another CDN route', () async {
+    final payload = bytesOf(12);
+    final operation = UpdateDownloadOperation();
+    final requested = <String>[];
+    await expectLater(
+      downloader((uri) async {
+        requested.add(uri.host);
+        return _FakeResponse(
+          statusCode: 200,
+          chunks: [payload.sublist(0, 4), payload.sublist(4)],
+          contentLength: payload.length,
+        );
+      }).download(
+        release: releaseWith([asset()]),
+        asset: asset(),
+        operation: operation,
+        onProgress: (received, _) {
+          if (received > 0) operation.cancel();
+        },
+      ),
+      throwsA(isA<UpdateDownloadCancelled>()),
+    );
+    expect(requested, ['ghfast.top']);
   });
 
   test('never overwrites an existing downloaded package', () async {

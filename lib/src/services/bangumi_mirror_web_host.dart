@@ -79,6 +79,7 @@ typedef MirrorNavigationBlockedCallback = void Function(
 
 typedef MirrorWebHostFactory = Future<MirrorWebHost> Function({
   required Uri initialUri,
+  required Set<String> allowedHosts,
   required MirrorLoadCallback onLoadStart,
   required MirrorLoadCallback onLoadStop,
   required MirrorLoadErrorCallback onError,

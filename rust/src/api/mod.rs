@@ -122,7 +122,7 @@ pub fn set_bangumi_token(token: Option<String>) {
 }
 
 /// Route Bangumi API calls through the community reverse proxy
-/// (bangumi.lat, Mirrox) instead of api.bgm.tv. Opt-in and verified first.
+/// (bgm.lat, Mirrox) instead of api.bgm.tv. Opt-in and verified first.
 pub fn set_bangumi_mirror(enabled: bool) {
     bangumi::set_mirror(enabled);
 }

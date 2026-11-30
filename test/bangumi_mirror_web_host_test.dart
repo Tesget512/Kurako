@@ -15,11 +15,12 @@ void main() {
     await tester.pumpWidget(
       MaterialApp(
         home: BangumiMirrorVerificationPage(
-          onApiProof: (_) async => 'https://lain.bangumi.lat/cover.jpg',
+          onApiProof: (_) async => 'https://lain.bgm.lat/cover.jpg',
           onImageProof: (_, _) async {},
           hostFactory:
               ({
                 required initialUri,
+                required Set<String> allowedHosts,
                 required onLoadStart,
                 required onLoadStop,
                 required onError,
@@ -56,6 +57,65 @@ void main() {
     expect(host.disposeCount, 1);
   });
 
+  testWidgets('dynamic discovery controls the WebView host allowlist', (
+    tester,
+  ) async {
+    late _FakeMirrorWebHost host;
+    late Set<String> capturedAllowedHosts;
+    await tester.pumpWidget(
+      MaterialApp(
+        home: BangumiMirrorVerificationPage(
+          apiProbeUri: Uri.parse(
+            'https://api.mirror.example/v0/subjects/541285',
+          ),
+          allowedHosts: const {'api.mirror.example'},
+          onApiProof: (_) async => 'https://lain.mirror.example/cover.jpg',
+          onImageProof: (_, _) async {},
+          hostFactory:
+              ({
+                required initialUri,
+                required allowedHosts,
+                required onLoadStart,
+                required onLoadStop,
+                required onError,
+                required onNavigationBlocked,
+              }) async {
+                capturedAllowedHosts = allowedHosts;
+                host = _FakeMirrorWebHost(
+                  initialUri: initialUri,
+                  onLoadStart: onLoadStart,
+                  onLoadStop: onLoadStop,
+                  onError: onError,
+                  onNavigationBlocked: onNavigationBlocked,
+                  pageText: '{"id":541285,"name":"probe"}',
+                );
+                return host;
+              },
+        ),
+      ),
+    );
+    await tester.pump();
+    await tester.pump();
+
+    expect(
+      host.initialUri,
+      Uri.parse('https://api.mirror.example/v0/subjects/541285'),
+    );
+    expect(capturedAllowedHosts, {'api.mirror.example'});
+    host.finishLoad(Uri.parse('https://api.mirror.example/v0/subjects/541285'));
+    await tester.pump();
+    await tester.pump();
+    await tester.tap(find.text('检查并继续'));
+    await tester.pump();
+    await tester.pump();
+
+    expect(
+      capturedAllowedHosts,
+      containsAll(<String>['api.mirror.example', 'lain.mirror.example']),
+    );
+    expect(host.loadedUri, Uri.parse('https://lain.mirror.example/cover.jpg'));
+  });
+
   testWidgets('Linux host is removed while a Flutter result panel is shown', (
     tester,
   ) async {
@@ -63,11 +123,12 @@ void main() {
     await tester.pumpWidget(
       MaterialApp(
         home: BangumiMirrorVerificationPage(
-          onApiProof: (_) async => 'https://lain.bangumi.lat/cover.jpg',
+          onApiProof: (_) async => 'https://lain.bgm.lat/cover.jpg',
           onImageProof: (_, _) async {},
           hostFactory:
               ({
                 required initialUri,
+                required Set<String> allowedHosts,
                 required onLoadStart,
                 required onLoadStop,
                 required onError,
@@ -104,11 +165,12 @@ void main() {
     await tester.pumpWidget(
       MaterialApp(
         home: BangumiMirrorVerificationPage(
-          onApiProof: (_) async => 'https://lain.bangumi.lat/cover.jpg',
+          onApiProof: (_) async => 'https://lain.bgm.lat/cover.jpg',
           onImageProof: (_, _) async {},
           hostFactory:
               ({
                 required initialUri,
+                required Set<String> allowedHosts,
                 required onLoadStart,
                 required onLoadStop,
                 required onError,
@@ -137,14 +199,14 @@ void main() {
     await tester.tap(find.text('检查并继续'));
     await tester.pump();
     await tester.pump();
-    expect(host.loadedUri, Uri.parse('https://lain.bangumi.lat/cover.jpg'));
+    expect(host.loadedUri, Uri.parse('https://lain.bgm.lat/cover.jpg'));
     expect(find.byType(LinearProgressIndicator), findsOneWidget);
 
     host.finishLoadAt(apiGeneration, Uri.parse(bangumiMirrorApiProbe));
     await tester.pump();
     expect(find.byType(LinearProgressIndicator), findsOneWidget);
 
-    host.finishLoad(Uri.parse('https://lain.bangumi.lat/cover.jpg'));
+    host.finishLoad(Uri.parse('https://lain.bgm.lat/cover.jpg'));
     await tester.pump();
     expect(find.byType(LinearProgressIndicator), findsNothing);
   });
@@ -161,6 +223,7 @@ void main() {
           hostFactory:
               ({
                 required initialUri,
+                required Set<String> allowedHosts,
                 required onLoadStart,
                 required onLoadStop,
                 required onError,
@@ -202,11 +265,12 @@ void main() {
     await tester.pumpWidget(
       MaterialApp(
         home: BangumiMirrorVerificationPage(
-          onApiProof: (_) async => 'https://lain.bangumi.lat/cover.jpg',
+          onApiProof: (_) async => 'https://lain.bgm.lat/cover.jpg',
           onImageProof: (_, _) async {},
           hostFactory:
               ({
                 required initialUri,
+                required Set<String> allowedHosts,
                 required onLoadStart,
                 required onLoadStop,
                 required onError,
@@ -219,7 +283,7 @@ void main() {
                   onError: onError,
                   onNavigationBlocked: onNavigationBlocked,
                   pageText: '{"id":541285,"name":"きみが死ぬまで恋をしたい"}',
-                  failLoadUri: Uri.parse('https://lain.bangumi.lat/cover.jpg'),
+                  failLoadUri: Uri.parse('https://lain.bgm.lat/cover.jpg'),
                 );
                 return host;
               },
@@ -248,11 +312,12 @@ void main() {
     await tester.pumpWidget(
       MaterialApp(
         home: BangumiMirrorVerificationPage(
-          onApiProof: (_) async => 'https://lain.bangumi.lat/cover.jpg',
+          onApiProof: (_) async => 'https://lain.bgm.lat/cover.jpg',
           onImageProof: (_, _) async {},
           hostFactory:
               ({
                 required initialUri,
+                required Set<String> allowedHosts,
                 required onLoadStart,
                 required onLoadStop,
                 required onError,
@@ -288,12 +353,13 @@ void main() {
     await tester.pumpWidget(
       MaterialApp(
         home: BangumiMirrorVerificationPage(
-          onApiProof: (_) async => 'https://lain.bangumi.lat/cover.jpg',
+          onApiProof: (_) async => 'https://lain.bgm.lat/cover.jpg',
           onImageProof: (_, _) async {},
           loadTimeout: const Duration(seconds: 5),
           hostFactory:
               ({
                 required initialUri,
+                required Set<String> allowedHosts,
                 required onLoadStart,
                 required onLoadStop,
                 required onError,
@@ -327,11 +393,12 @@ void main() {
     await tester.pumpWidget(
       MaterialApp(
         home: BangumiMirrorVerificationPage(
-          onApiProof: (_) async => 'https://lain.bangumi.lat/cover.jpg',
+          onApiProof: (_) async => 'https://lain.bgm.lat/cover.jpg',
           onImageProof: (_, _) async {},
           hostFactory:
               ({
                 required initialUri,
+                required Set<String> allowedHosts,
                 required onLoadStart,
                 required onLoadStop,
                 required onError,
@@ -371,11 +438,12 @@ void main() {
     await tester.pumpWidget(
       MaterialApp(
         home: BangumiMirrorVerificationPage(
-          onApiProof: (_) async => 'https://lain.bangumi.lat/cover.jpg',
+          onApiProof: (_) async => 'https://lain.bgm.lat/cover.jpg',
           onImageProof: (_, _) async {},
           hostFactory:
               ({
                 required initialUri,
+                required Set<String> allowedHosts,
                 required onLoadStart,
                 required onLoadStop,
                 required onError,

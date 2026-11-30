@@ -2,13 +2,19 @@ use crate::models::BangumiSubject;
 use anyhow::{Context, Result};
 use once_cell::sync::Lazy;
 use serde::{Deserialize, Serialize};
+use std::net::IpAddr;
 use std::sync::Mutex;
 
 const BASE_OFFICIAL: &str = "https://api.bgm.tv";
-/// Public, read-only Bangumi mirror. Account/OAuth traffic always stays official.
-const MIRROR_API_HOST: &str = "api.bangumi.lat";
-pub const BASE_MIRROR: &str = "https://api.bangumi.lat";
-pub const IMAGE_MIRROR_HOST: &str = "lain.bangumi.lat";
+/// Compiled primary endpoints. Discovery may replace these at runtime after
+/// validating a Mirrox-controlled HTTPS redirect and a real API/image response.
+const CURRENT_MIRROR_SITE_HOST: &str = "bgm.lat";
+pub const CURRENT_MIRROR_API_HOST: &str = "api.bgm.lat";
+pub const CURRENT_MIRROR_IMAGE_HOST: &str = "lain.bgm.lat";
+const LEGACY_MIRROR_SITE_HOST: &str = "bangumi.lat";
+const LEGACY_MIRROR_API_HOST: &str = "api.bangumi.lat";
+pub const BASE_MIRROR: &str = "https://api.bgm.lat";
+pub const IMAGE_MIRROR_HOST: &str = CURRENT_MIRROR_IMAGE_HOST;
 const MIRROR_PROBE_SUBJECT_ID: i64 = 541285;
 /// Official OAuth lives on the main site, not the API host.
 const OAUTH_OFFICIAL: &str = "https://bgm.tv/oauth";
@@ -17,7 +23,342 @@ const OAUTH_OFFICIAL: &str = "https://bgm.tv/oauth";
 /// answers every server-side POST there with a challenge page, so the code
 /// exchange always goes to the official endpoint. The token itself is valid on
 /// both hosts, which is why only the page needs a route choice.
-const OAUTH_PAGE_MIRROR: &str = "https://bangumi.lat/oauth";
+const OAUTH_PAGE_MIRROR: &str = "https://bgm.lat/oauth";
+
+fn mirror_site_discovery_urls() -> [String; 2] {
+    [
+        format!("https://{CURRENT_MIRROR_SITE_HOST}/"),
+        format!("https://{LEGACY_MIRROR_SITE_HOST}/"),
+    ]
+}
+
+fn derived_api_host(site_host: &str) -> String {
+    let host = site_host.trim().trim_end_matches('.').to_ascii_lowercase();
+    let root = host.strip_prefix("www.").unwrap_or(&host);
+    format!("api.{root}")
+}
+
+fn mirror_api_discovery_urls(site_host: &str) -> Vec<String> {
+    let mut urls = vec![format!(
+        "https://{CURRENT_MIRROR_API_HOST}/v0/subjects/{MIRROR_PROBE_SUBJECT_ID}"
+    )];
+    let derived = format!(
+        "https://{}/v0/subjects/{MIRROR_PROBE_SUBJECT_ID}",
+        derived_api_host(site_host)
+    );
+    if !urls.contains(&derived) {
+        urls.push(derived);
+    }
+    let legacy = format!("https://{LEGACY_MIRROR_API_HOST}/v0/subjects/{MIRROR_PROBE_SUBJECT_ID}");
+    if !urls.contains(&legacy) {
+        urls.push(legacy);
+    }
+    urls
+}
+
+fn validate_discovered_mirror_url(url: &reqwest::Url) -> Result<()> {
+    let host = url
+        .host_str()
+        .filter(|host| !host.trim().is_empty())
+        .context("discovered mirror host missing")?;
+    let normalized = host.trim_end_matches('.').to_ascii_lowercase();
+    let blocked_suffix = [
+        "localhost",
+        ".local",
+        ".internal",
+        ".home.arpa",
+        ".localhost",
+    ]
+    .iter()
+    .any(|suffix| normalized == *suffix || normalized.ends_with(suffix));
+    if url.scheme() != "https"
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.port().is_some()
+        || host.parse::<IpAddr>().is_ok()
+        || !normalized.contains('.')
+        || normalized.starts_with('.')
+        || normalized.ends_with('.')
+        || blocked_suffix
+    {
+        anyhow::bail!("discovered mirror URL is not an allowed public HTTPS host");
+    }
+    Ok(())
+}
+
+fn mirror_discovery_redirect_allowed(previous_len: usize, next: &reqwest::Url) -> bool {
+    previous_len < 3 && validate_discovered_mirror_url(next).is_ok()
+}
+
+fn mirror_subject_image(body: &[u8]) -> Result<Option<String>> {
+    let text = String::from_utf8_lossy(body);
+    if is_anubis_page(&text) {
+        return Ok(None);
+    }
+    let value: serde_json::Value =
+        serde_json::from_slice(body).map_err(|_| anyhow::anyhow!(MIRROR_FAILURE))?;
+    if value["id"].as_i64() != Some(MIRROR_PROBE_SUBJECT_ID) {
+        anyhow::bail!(MIRROR_FAILURE);
+    }
+    ["large", "common", "medium", "small"]
+        .iter()
+        .find_map(|key| value["images"][*key].as_str())
+        .map(|image| Some(image.to_string()))
+        .ok_or_else(|| anyhow::anyhow!("反向代理 API 返回有效条目但无可验证封面，未开启反向代理。"))
+}
+
+/// The validated endpoint set returned to Dart for one discovery attempt.
+/// `requires_verification` means the API candidate is known but is serving an
+/// Anubis challenge, so the WebView must complete it before account traffic is
+/// allowed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MirrorDiscovery {
+    pub site_origin: String,
+    pub api_origin: String,
+    pub api_host: String,
+    pub image_url: Option<String>,
+    pub image_host: Option<String>,
+    pub requires_verification: bool,
+}
+
+fn origin_from_url(url: &reqwest::Url) -> Result<String> {
+    validate_discovered_mirror_url(url)?;
+    let host = url.host_str().context("discovered mirror host missing")?;
+    Ok(format!("{}://{host}", url.scheme()))
+}
+
+fn canonical_mirror_site_origin(value: &str) -> Result<String> {
+    let url = reqwest::Url::parse(value)?;
+    validate_discovered_mirror_url(&url)?;
+    let host = url
+        .host_str()
+        .context("discovered mirror host missing")?
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    Ok(format!(
+        "https://{}",
+        host.strip_prefix("www.").unwrap_or(&host)
+    ))
+}
+
+fn mirror_discovery_client() -> Result<reqwest::Client> {
+    let mut builder = reqwest::Client::builder()
+        .user_agent(USER_AGENT)
+        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            let followed = attempt.previous().len().saturating_sub(1);
+            if mirror_discovery_redirect_allowed(followed, attempt.url()) {
+                attempt.follow()
+            } else {
+                attempt.error("mirror discovery redirect rejected")
+            }
+        }))
+        .connect_timeout(std::time::Duration::from_secs(8))
+        .timeout(std::time::Duration::from_secs(15));
+    builder = crate::tls::configure(builder);
+    if let Some(proxy) = detect_system_proxy() {
+        builder = builder
+            .proxy(reqwest::Proxy::all(proxy).context("invalid mirror discovery system proxy")?);
+    }
+    builder.build().context("build mirror discovery client")
+}
+
+async fn read_discovery_body(response: &mut reqwest::Response, limit: usize) -> Result<Vec<u8>> {
+    let mut body = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .context("mirror discovery response failed")?
+    {
+        if body.len().saturating_add(chunk.len()) > limit {
+            anyhow::bail!("mirror discovery response too large");
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
+async fn discover_mirror_site_origin(client: &reqwest::Client) -> Result<String> {
+    let mut last_error = None;
+    for url in mirror_site_discovery_urls() {
+        let parsed = reqwest::Url::parse(&url)?;
+        validate_discovered_mirror_url(&parsed)?;
+        match client
+            .get(parsed)
+            .header(reqwest::header::ACCEPT, "text/html,application/xhtml+xml")
+            .send()
+            .await
+        {
+            Ok(response) if response.status().is_success() => {
+                return canonical_mirror_site_origin(response.url().as_str());
+            }
+            Ok(response) => {
+                last_error = Some(format!(
+                    "mirror site discovery returned HTTP {}",
+                    response.status().as_u16()
+                ));
+            }
+            Err(error) => last_error = Some(error.to_string()),
+        }
+    }
+    Err(anyhow::anyhow!(
+        "{}",
+        last_error.unwrap_or_else(|| "mirror site discovery failed".to_string())
+    ))
+}
+
+async fn discover_mirror_image_url(
+    client: &reqwest::Client,
+    image: &str,
+) -> Result<(String, String)> {
+    let parsed = reqwest::Url::parse(image).context("反向代理封面地址无效")?;
+    validate_discovered_mirror_url(&parsed)?;
+    let mut response = client
+        .get(parsed)
+        .header(reqwest::header::ACCEPT, "image/*")
+        .send()
+        .await
+        .context("mirror image discovery failed")?;
+    if !response.status().is_success() {
+        anyhow::bail!(MIRROR_FAILURE);
+    }
+    let final_url = response.url().clone();
+    validate_discovered_mirror_url(&final_url)?;
+    let is_image = response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.to_ascii_lowercase().starts_with("image/"));
+    if !is_image {
+        anyhow::bail!(MIRROR_FAILURE);
+    }
+    let body = read_discovery_body(&mut response, 8 * 1024 * 1024).await?;
+    if body.is_empty() {
+        anyhow::bail!(MIRROR_FAILURE);
+    }
+    let host = final_url
+        .host_str()
+        .context("mirror image host missing")?
+        .to_string();
+    Ok((final_url.to_string(), host))
+}
+
+fn store_candidate_mirror(discovery: &MirrorDiscovery) {
+    let mut state = MIRROR_ENDPOINTS
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    state.candidate = Some(MirrorEndpoints {
+        site_origin: discovery.site_origin.clone(),
+        api_origin: discovery.api_origin.clone(),
+        api_host: discovery.api_host.clone(),
+        image_url: discovery.image_url.clone(),
+        image_host: discovery.image_host.clone(),
+    });
+    state.verified = None;
+}
+
+fn begin_mirror_discovery() {
+    MIRROR.store(false, std::sync::atomic::Ordering::Relaxed);
+    let mut state = MIRROR_ENDPOINTS
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    state.candidate = None;
+    state.verified = None;
+}
+
+async fn discover_mirror_with_client(client: &reqwest::Client) -> Result<MirrorDiscovery> {
+    let site_origin = discover_mirror_site_origin(client).await?;
+    let site_host = reqwest::Url::parse(&site_origin)?
+        .host_str()
+        .context("mirror site host missing")?
+        .to_string();
+    let mut challenged = None;
+    let mut last_error = None;
+    for url in mirror_api_discovery_urls(&site_host) {
+        let parsed = reqwest::Url::parse(&url)?;
+        validate_discovered_mirror_url(&parsed)?;
+        let mut response = match mirror_discovery_request(client, parsed).send().await {
+            Ok(response) => response,
+            Err(error) => {
+                last_error = Some(error.to_string());
+                continue;
+            }
+        };
+        let final_url = response.url().clone();
+        let api_origin = match origin_from_url(&final_url) {
+            Ok(origin) => origin,
+            Err(error) => {
+                last_error = Some(error.to_string());
+                continue;
+            }
+        };
+        let api_host = final_url
+            .host_str()
+            .context("mirror API host missing")?
+            .to_string();
+        let status = response.status();
+        let body = read_discovery_body(&mut response, 1024 * 1024).await?;
+        let text = String::from_utf8_lossy(&body);
+        if is_anubis_page(&text) {
+            challenged.get_or_insert_with(|| MirrorDiscovery {
+                site_origin: site_origin.clone(),
+                api_origin: api_origin.clone(),
+                api_host: api_host.clone(),
+                image_url: None,
+                image_host: None,
+                requires_verification: true,
+            });
+            continue;
+        }
+        if !status.is_success() {
+            last_error = Some(format!(
+                "mirror API discovery returned HTTP {}",
+                status.as_u16()
+            ));
+            continue;
+        }
+        let image = match mirror_subject_image(&body) {
+            Ok(Some(image)) => image,
+            Ok(None) => {
+                last_error =
+                    Some("mirror API returned a challenge without Anubis markers".to_string());
+                continue;
+            }
+            Err(error) => {
+                last_error = Some(error.to_string());
+                continue;
+            }
+        };
+        match discover_mirror_image_url(client, &image).await {
+            Ok((image_url, image_host)) => {
+                let discovery = MirrorDiscovery {
+                    site_origin: site_origin.clone(),
+                    api_origin,
+                    api_host,
+                    image_url: Some(image_url),
+                    image_host: Some(image_host),
+                    requires_verification: false,
+                };
+                store_candidate_mirror(&discovery);
+                return Ok(discovery);
+            }
+            Err(error) => last_error = Some(error.to_string()),
+        }
+    }
+    if let Some(discovery) = challenged {
+        store_candidate_mirror(&discovery);
+        return Ok(discovery);
+    }
+    Err(anyhow::anyhow!(
+        "{}",
+        last_error.unwrap_or_else(|| MIRROR_FAILURE.to_string())
+    ))
+}
+
+pub async fn discover_mirror() -> Result<MirrorDiscovery> {
+    begin_mirror_discovery();
+    let client = mirror_discovery_client()?;
+    discover_mirror_with_client(&client).await
+}
 
 /// Mirror is opt-in and only becomes enabled after an application-side probe.
 static MIRROR: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -28,11 +369,10 @@ static COLLECTION_VIA_MIRROR: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
 pub fn set_mirror(enabled: bool) {
-    let guard = MIRROR_VERIFICATION.lock().unwrap();
-    let verified = guard
-        .as_ref()
-        .is_some_and(|v| v.api_verified && v.image_verified);
-    MIRROR.store(enabled && verified, std::sync::atomic::Ordering::Relaxed);
+    MIRROR.store(
+        enabled && mirror_is_verified(),
+        std::sync::atomic::Ordering::Relaxed,
+    );
 }
 
 /// Configure which traffic may use the reverse proxy. Both flags are ignored
@@ -56,35 +396,147 @@ fn mirror_route(flag: &std::sync::atomic::AtomicBool) -> bool {
         && flag.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-fn api_base() -> &'static str {
+fn api_base() -> String {
     if MIRROR.load(std::sync::atomic::Ordering::Relaxed) {
-        BASE_MIRROR
+        verified_mirror_endpoints()
+            .map(|endpoints| endpoints.api_origin)
+            .unwrap_or_else(|| BASE_OFFICIAL.to_string())
     } else {
-        BASE_OFFICIAL
+        BASE_OFFICIAL.to_string()
     }
 }
 
 /// The authorization page the browser opens; the only OAuth URL that may be
 /// routed through the reverse proxy.
-fn oauth_page_base() -> &'static str {
+fn oauth_page_base() -> String {
     if mirror_route(&OAUTH_VIA_MIRROR) {
-        OAUTH_PAGE_MIRROR
+        verified_mirror_endpoints()
+            .map(|endpoints| format!("{}/oauth", endpoints.site_origin))
+            .unwrap_or_else(|| OAUTH_PAGE_MIRROR.to_string())
     } else {
-        OAUTH_OFFICIAL
+        OAUTH_OFFICIAL.to_string()
     }
 }
 
 /// Collections default to the official API; the per-feature opt-in can route
 /// them through the reverse proxy instead.
-fn collection_base() -> &'static str {
+fn collection_base() -> String {
     if mirror_route(&COLLECTION_VIA_MIRROR) {
-        BASE_MIRROR
+        verified_mirror_endpoints()
+            .map(|endpoints| endpoints.api_origin)
+            .unwrap_or_else(|| BASE_OFFICIAL.to_string())
     } else {
-        BASE_OFFICIAL
+        BASE_OFFICIAL.to_string()
     }
 }
 const USER_AGENT: &str = "Kurako/1.0";
 const MIRROR_FAILURE: &str = "Bangumi 反向代理验证已失效或请求被拦截，请在设置中重新验证或关闭反向代理回退官方；请确保 WebView 与应用使用相同网络/代理出口（UA/IP 改变会使验证失效）。";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct MirrorEndpoints {
+    site_origin: String,
+    api_origin: String,
+    api_host: String,
+    image_url: Option<String>,
+    image_host: Option<String>,
+}
+
+#[derive(Default)]
+struct MirrorEndpointState {
+    candidate: Option<MirrorEndpoints>,
+    verified: Option<MirrorEndpoints>,
+}
+
+static MIRROR_ENDPOINTS: Lazy<std::sync::RwLock<MirrorEndpointState>> =
+    Lazy::new(|| std::sync::RwLock::new(MirrorEndpointState::default()));
+
+fn verified_mirror_endpoints() -> Option<MirrorEndpoints> {
+    MIRROR_ENDPOINTS
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .verified
+        .clone()
+}
+
+fn mirror_is_verified() -> bool {
+    if verified_mirror_endpoints().is_none() {
+        return false;
+    }
+    MIRROR_VERIFICATION
+        .lock()
+        .unwrap()
+        .as_ref()
+        .is_some_and(|verification| verification.api_verified && verification.image_verified)
+}
+
+fn host_may_receive_account_bearer(host: &str) -> bool {
+    mirror_is_verified()
+        && verified_mirror_endpoints().is_some_and(|endpoints| endpoints.api_host == host)
+}
+
+fn is_mirror_runtime_host(host: &str) -> bool {
+    let state = MIRROR_ENDPOINTS
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    state
+        .candidate
+        .as_ref()
+        .into_iter()
+        .chain(state.verified.as_ref())
+        .any(|endpoints| {
+            endpoints.api_host == host || endpoints.image_host.as_deref() == Some(host)
+        })
+}
+
+fn mirror_discovery_request(
+    client: &reqwest::Client,
+    url: impl reqwest::IntoUrl,
+) -> reqwest::RequestBuilder {
+    client
+        .get(url)
+        .header(reqwest::header::ACCEPT, "application/json")
+}
+
+#[cfg(test)]
+fn set_discovered_mirror_for_test(
+    site_origin: &str,
+    api_origin: &str,
+    image_origin: &str,
+    verified: bool,
+) {
+    let endpoints = MirrorEndpoints {
+        site_origin: site_origin.to_string(),
+        api_origin: api_origin.to_string(),
+        api_host: reqwest::Url::parse(api_origin)
+            .unwrap()
+            .host_str()
+            .unwrap()
+            .to_string(),
+        image_url: Some(format!("{image_origin}/cover.jpg")),
+        image_host: Some(
+            reqwest::Url::parse(image_origin)
+                .unwrap()
+                .host_str()
+                .unwrap()
+                .to_string(),
+        ),
+    };
+    let mut state = MIRROR_ENDPOINTS
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    state.candidate = Some(endpoints.clone());
+    state.verified = verified.then_some(endpoints);
+    *MIRROR_VERIFICATION
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = verified.then(|| MirrorVerification {
+        generation: 0,
+        api_cookie: String::new(),
+        image_cookie: String::new(),
+        user_agent: USER_AGENT.to_string(),
+        api_verified: true,
+        image_verified: true,
+    });
+}
 
 // Deliberately no Debug/Serialize: these are local challenge credentials, not OAuth.
 #[derive(Clone)]
@@ -155,6 +607,10 @@ pub fn configure_mirror_verification(
     }
     let mut guard = MIRROR_VERIFICATION.lock().unwrap();
     MIRROR.store(false, std::sync::atomic::Ordering::Relaxed);
+    MIRROR_ENDPOINTS
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .verified = None;
     let api_verified = guard.as_ref().is_some_and(|v| {
         v.api_cookie == api_cookie && v.user_agent == user_agent && v.api_verified
     });
@@ -173,6 +629,11 @@ pub fn clear_mirror_verification() {
     let mut guard = MIRROR_VERIFICATION.lock().unwrap();
     MIRROR.store(false, std::sync::atomic::Ordering::Relaxed);
     *guard = None;
+    let mut endpoints = MIRROR_ENDPOINTS
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    endpoints.candidate = None;
+    endpoints.verified = None;
 }
 
 fn proof_headers(
@@ -214,18 +675,23 @@ fn mirror_headers(req: reqwest::RequestBuilder, image: bool) -> reqwest::Request
 
 fn mirror_image_url(image: &str) -> Result<reqwest::Url> {
     let mut url = reqwest::Url::parse(image).context("反向代理封面地址无效")?;
-    if !matches!(
-        url.host_str(),
-        Some("lain.bgm.tv" | "bgmimg.anibt.net" | "lain.bangumi.lat")
-    ) || !url.username().is_empty()
-        || url.password().is_some()
-        || url.port().is_some()
-    {
-        anyhow::bail!("反向代理返回未知封面域名，未开启反向代理。");
+    validate_discovered_mirror_url(&url)?;
+    let endpoints = MIRROR_ENDPOINTS
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .candidate
+        .clone()
+        .ok_or_else(|| anyhow::anyhow!(MIRROR_FAILURE))?;
+    let site_host = reqwest::Url::parse(&endpoints.site_origin)?
+        .host_str()
+        .context("反向代理站点主机缺失")?
+        .to_string();
+    let image_host = url.host_str().context("反向代理封面主机缺失")?.to_string();
+    if image_host != site_host && !image_host.ends_with(&format!(".{site_host}")) {
+        anyhow::bail!("反向代理返回的封面域名不在已验证站点下，未开启反向代理。");
     }
     url.set_scheme("https")
         .map_err(|_| anyhow::anyhow!("反向代理封面协议无效"))?;
-    url.set_host(Some(IMAGE_MIRROR_HOST))?;
     Ok(url)
 }
 
@@ -237,12 +703,19 @@ pub async fn probe_mirror() -> Result<String> {
         .unwrap()
         .clone()
         .ok_or_else(|| anyhow::anyhow!(MIRROR_FAILURE))?;
+    let endpoints = MIRROR_ENDPOINTS
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .candidate
+        .clone()
+        .ok_or_else(|| anyhow::anyhow!(MIRROR_FAILURE))?;
     let c = client()?;
     let mut resp = send_with_backoff(
         || {
             proof_headers(
                 c.get(format!(
-                    "{BASE_MIRROR}/v0/subjects/{MIRROR_PROBE_SUBJECT_ID}"
+                    "{}/v0/subjects/{MIRROR_PROBE_SUBJECT_ID}",
+                    endpoints.api_origin
                 )),
                 &proof,
                 false,
@@ -254,35 +727,25 @@ pub async fn probe_mirror() -> Result<String> {
     if !resp.status().is_success() {
         anyhow::bail!(MIRROR_FAILURE);
     }
-    let mut body = Vec::new();
-    while let Some(chunk) = resp
-        .chunk()
-        .await
-        .map_err(|_| anyhow::anyhow!(MIRROR_FAILURE))?
-    {
-        if body.len().saturating_add(chunk.len()) > 1024 * 1024 {
-            anyhow::bail!("反向代理 API 响应超过验证大小限制，未开启反向代理。");
-        }
-        body.extend_from_slice(&chunk);
-    }
-    let value: serde_json::Value =
-        serde_json::from_slice(&body).map_err(|_| anyhow::anyhow!(MIRROR_FAILURE))?;
-    if value["id"].as_i64() != Some(MIRROR_PROBE_SUBJECT_ID) {
-        anyhow::bail!(MIRROR_FAILURE);
-    }
-    let image = ["large", "common", "medium", "small"]
-        .iter()
-        .find_map(|key| value["images"][*key].as_str())
-        .ok_or_else(|| {
-            anyhow::anyhow!("反向代理 API 返回有效条目但无可验证封面，未开启反向代理。")
-        })?;
-    let url = mirror_image_url(image)?;
+    let body = read_discovery_body(&mut resp, 1024 * 1024).await?;
+    let image = mirror_subject_image(&body)?.ok_or_else(|| anyhow::anyhow!(MIRROR_FAILURE))?;
+    let url = mirror_image_url(&image)?;
+    let image_host = url.host_str().context("反向代理封面主机缺失")?.to_string();
     let mut guard = MIRROR_VERIFICATION.lock().unwrap();
     let v = guard
         .as_mut()
         .filter(|v| v.generation == proof.generation)
         .ok_or_else(|| anyhow::anyhow!("反向代理验证配置已改变，请重新开始验证。"))?;
     v.api_verified = true;
+    let mut state = MIRROR_ENDPOINTS
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let candidate = state
+        .candidate
+        .as_mut()
+        .ok_or_else(|| anyhow::anyhow!(MIRROR_FAILURE))?;
+    candidate.image_url = Some(url.to_string());
+    candidate.image_host = Some(image_host);
     Ok(url.to_string())
 }
 
@@ -293,9 +756,19 @@ pub async fn probe_mirror_image(image_url: String) -> Result<()> {
         .clone()
         .filter(|v| v.api_verified)
         .ok_or_else(|| anyhow::anyhow!(MIRROR_FAILURE))?;
+    let candidate = MIRROR_ENDPOINTS
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .candidate
+        .clone()
+        .ok_or_else(|| anyhow::anyhow!(MIRROR_FAILURE))?;
+    let expected_image_host = candidate
+        .image_host
+        .as_deref()
+        .ok_or_else(|| anyhow::anyhow!(MIRROR_FAILURE))?;
     let url = reqwest::Url::parse(&image_url).context("反向代理封面地址无效")?;
     if url.scheme() != "https"
-        || url.host_str() != Some(IMAGE_MIRROR_HOST)
+        || url.host_str() != Some(expected_image_host)
         || !url.username().is_empty()
         || url.password().is_some()
         || url.port().is_some()
@@ -337,6 +810,10 @@ pub async fn probe_mirror_image(image_url: String) -> Result<()> {
         .filter(|v| v.generation == proof.generation && v.api_verified)
         .ok_or_else(|| anyhow::anyhow!("反向代理验证配置已改变，请重新开始验证。"))?;
     v.image_verified = true;
+    let mut state = MIRROR_ENDPOINTS
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    state.verified = state.candidate.clone();
     Ok(())
 }
 
@@ -423,7 +900,7 @@ fn client() -> Result<reqwest::Client> {
             let mirror = attempt
                 .previous()
                 .iter()
-                .any(|url| matches!(url.host_str(), Some("api.bangumi.lat" | "lain.bangumi.lat")));
+                .any(|url| url.host_str().is_some_and(is_mirror_runtime_host));
             if mirror || attempt.previous().len() >= 10 {
                 attempt.stop()
             } else {
@@ -605,7 +1082,7 @@ fn auth(req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
         .try_clone()
         .and_then(|r| r.build().ok())
         .and_then(|r| r.url().host_str().map(str::to_owned));
-    if host.as_deref() == Some(MIRROR_API_HOST) {
+    if host.as_deref().is_some_and(host_may_receive_account_bearer) {
         return mirror_headers(req, false);
     }
     if host.as_deref() != Some("api.bgm.tv") {
@@ -631,11 +1108,13 @@ fn collection_auth(req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
         .try_clone()
         .and_then(|r| r.build().ok())
         .and_then(|r| r.url().host_str().map(str::to_owned));
-    let req = match host.as_deref() {
-        Some(MIRROR_API_HOST) => mirror_headers(req, false),
-        Some("api.bgm.tv") => req,
+    let req = if host.as_deref().is_some_and(host_may_receive_account_bearer) {
+        mirror_headers(req, false)
+    } else if host.as_deref() == Some("api.bgm.tv") {
+        req
+    } else {
         // Never attach account credentials to any other host.
-        _ => return req,
+        return req;
     };
     let tok = TOKEN.lock().unwrap().clone();
     match tok {
@@ -792,11 +1271,7 @@ async fn send_with_backoff(
         let mirror_request = builder
             .try_clone()
             .and_then(|r| r.build().ok())
-            .is_some_and(|r| {
-                r.url()
-                    .host_str()
-                    .is_some_and(|h| h == MIRROR_API_HOST || h == IMAGE_MIRROR_HOST)
-            });
+            .is_some_and(|r| r.url().host_str().is_some_and(is_mirror_runtime_host));
         let resp = builder.send().await.map_err(|e| {
             if mirror_request {
                 anyhow::anyhow!(MIRROR_FAILURE)
@@ -804,10 +1279,7 @@ async fn send_with_backoff(
                 anyhow::Error::new(e).context(format!("{what} request"))
             }
         })?;
-        let mirror = resp
-            .url()
-            .host_str()
-            .is_some_and(|host| host == MIRROR_API_HOST || host == IMAGE_MIRROR_HOST);
+        let mirror = resp.url().host_str().is_some_and(is_mirror_runtime_host);
         let html = resp
             .headers()
             .get(reqwest::header::CONTENT_TYPE)
@@ -1872,7 +2344,7 @@ fn parse_oauth_response(status: reqwest::StatusCode, body: &[u8]) -> Result<serd
 ///
 /// Always posts to the official endpoint, even when the authorization page was
 /// opened through the reverse proxy: Anubis answers a server-side POST on
-/// `bangumi.lat/oauth/*` with a challenge page, so that route can never
+/// the current Mirrox site's `/oauth/*` with a challenge page, so that route cannot
 /// exchange a code. A code issued after a proxied authorization is accepted
 /// here because it comes from the same Bangumi account, not from the host that
 /// rendered the form.
@@ -2146,7 +2618,7 @@ pub fn episode_title_numbers(titles: &[EpisodeTitle]) -> Vec<(i64, &EpisodeTitle
 /// Fetch episode titles for a subject's main episodes (type=0).
 pub async fn subject_episode_titles(subject_id: i64, limit: u32) -> Result<Vec<EpisodeTitle>> {
     let client = client()?;
-    subject_episode_titles_at(&client, api_base(), subject_id, limit).await
+    subject_episode_titles_at(&client, &api_base(), subject_id, limit).await
 }
 
 async fn subject_episode_titles_at(
@@ -2307,6 +2779,198 @@ mod match_tests {
     use super::*;
 
     #[test]
+    fn mirror_site_discovery_prefers_bgm_and_keeps_legacy_only_as_fallback() {
+        assert_eq!(CURRENT_MIRROR_SITE_HOST, "bgm.lat");
+        assert_eq!(CURRENT_MIRROR_API_HOST, "api.bgm.lat");
+        assert_eq!(CURRENT_MIRROR_IMAGE_HOST, "lain.bgm.lat");
+        assert_eq!(
+            mirror_site_discovery_urls(),
+            [
+                "https://bgm.lat/".to_string(),
+                "https://bangumi.lat/".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn mirror_api_discovery_derives_site_siblings_and_deduplicates() {
+        assert_eq!(
+            mirror_api_discovery_urls("bgm.lat"),
+            [
+                "https://api.bgm.lat/v0/subjects/541285",
+                "https://api.bangumi.lat/v0/subjects/541285",
+            ]
+        );
+        assert_eq!(
+            mirror_api_discovery_urls("www.example.com"),
+            [
+                "https://api.bgm.lat/v0/subjects/541285",
+                "https://api.example.com/v0/subjects/541285",
+                "https://api.bangumi.lat/v0/subjects/541285",
+            ]
+        );
+        assert_eq!(derived_api_host("bgm.lat"), "api.bgm.lat");
+        assert_eq!(derived_api_host("www.example.com"), "api.example.com");
+    }
+
+    #[test]
+    fn discovered_mirror_urls_reject_non_public_or_credentialed_forms() {
+        for value in [
+            "http://api.bgm.lat/v0/subjects/541285",
+            "https://user@api.bgm.lat/v0/subjects/541285",
+            "https://api.bgm.lat:444/v0/subjects/541285",
+            "https://127.0.0.1/v0/subjects/541285",
+            "https://localhost/v0/subjects/541285",
+            "https://api.local/v0/subjects/541285",
+            "https://api.internal/v0/subjects/541285",
+            "https://api.home.arpa/v0/subjects/541285",
+        ] {
+            let url = reqwest::Url::parse(value).unwrap();
+            assert!(
+                validate_discovered_mirror_url(&url).is_err(),
+                "accepted {value}"
+            );
+        }
+        for value in [
+            "https://api.bgm.lat/v0/subjects/541285",
+            "https://lain.bgm.lat/pic/cover/l/test.jpg",
+        ] {
+            let url = reqwest::Url::parse(value).unwrap();
+            assert!(
+                validate_discovered_mirror_url(&url).is_ok(),
+                "rejected {value}"
+            );
+        }
+    }
+
+    #[test]
+    fn mirror_discovery_state_promotes_only_exact_verified_hosts() {
+        let _guard = route_test_guard();
+        reset_routes();
+        clear_mirror_verification();
+        set_discovered_mirror_for_test(
+            "https://mirror.example",
+            "https://api.mirror.example",
+            "https://lain.mirror.example",
+            false,
+        );
+        MIRROR.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(!mirror_is_verified());
+        assert!(!host_may_receive_account_bearer("api.mirror.example"));
+        assert_eq!(api_base(), BASE_OFFICIAL);
+
+        set_discovered_mirror_for_test(
+            "https://mirror.example",
+            "https://api.mirror.example",
+            "https://lain.mirror.example",
+            true,
+        );
+        MIRROR.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(mirror_is_verified());
+        assert!(host_may_receive_account_bearer("api.mirror.example"));
+        assert!(!host_may_receive_account_bearer(
+            "api.mirror.example.evil.test"
+        ));
+        assert!(!host_may_receive_account_bearer("api.bangumi.lat"));
+        assert_eq!(api_base(), "https://api.mirror.example");
+        set_route_options(true, false);
+        assert_eq!(
+            oauth_page_base(),
+            "https://mirror.example/oauth",
+            "site origin must follow the verified discovery result"
+        );
+
+        set_route_options(false, true);
+        assert_eq!(collection_base(), "https://api.mirror.example");
+
+        clear_mirror_verification();
+        assert!(!mirror_is_verified());
+        assert!(!host_may_receive_account_bearer("api.mirror.example"));
+        assert_eq!(api_base(), BASE_OFFICIAL);
+        reset_routes();
+    }
+
+    #[test]
+    fn mirror_discovery_requests_start_without_credentials() {
+        let client = reqwest::Client::new();
+        let request = mirror_discovery_request(&client, "https://api.bgm.lat/v0/subjects/541285")
+            .build()
+            .unwrap();
+        assert!(!request
+            .headers()
+            .contains_key(reqwest::header::AUTHORIZATION));
+        assert!(!request.headers().contains_key(reqwest::header::COOKIE));
+        assert_eq!(
+            request
+                .headers()
+                .get(reqwest::header::ACCEPT)
+                .and_then(|value| value.to_str().ok()),
+            Some("application/json")
+        );
+    }
+
+    #[test]
+    fn mirror_discovery_api_body_validates_subject_and_recognizes_anubis() {
+        let image = mirror_subject_image(
+            br#"{"id":541285,"name":"probe","images":{"large":"https://lain.bgm.lat/c.jpg"}}"#,
+        )
+        .unwrap();
+        assert_eq!(image.as_deref(), Some("https://lain.bgm.lat/c.jpg"));
+        assert_eq!(
+            mirror_subject_image(br#"{"id":1,"name":"wrong"}"#)
+                .unwrap_err()
+                .to_string(),
+            MIRROR_FAILURE
+        );
+        assert_eq!(
+            mirror_subject_image(
+                br#"<html><script src="/.within.website/x/cmd/anubis/main.mjs"></script></html>"#
+            )
+            .unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn mirror_discovery_redirects_are_public_https_and_depth_bounded() {
+        let next = reqwest::Url::parse("https://api.bgm.lat/v0/subjects/541285").unwrap();
+        assert!(mirror_discovery_redirect_allowed(0, &next));
+        assert!(mirror_discovery_redirect_allowed(2, &next));
+        assert!(!mirror_discovery_redirect_allowed(3, &next));
+        let private = reqwest::Url::parse("https://127.0.0.1/probe").unwrap();
+        assert!(!mirror_discovery_redirect_allowed(0, &private));
+    }
+
+    #[test]
+    fn mirror_site_origin_is_canonicalized_before_sibling_discovery() {
+        assert_eq!(
+            canonical_mirror_site_origin("https://www.example.com/landing").unwrap(),
+            "https://example.com"
+        );
+        assert_eq!(
+            canonical_mirror_site_origin("https://bgm.lat/").unwrap(),
+            "https://bgm.lat"
+        );
+    }
+
+    #[test]
+    fn starting_discovery_clears_stale_runtime_hosts() {
+        let _guard = route_test_guard();
+        reset_routes();
+        set_discovered_mirror_for_test(
+            "https://old.example",
+            "https://api.old.example",
+            "https://lain.old.example",
+            true,
+        );
+        assert!(is_mirror_runtime_host("api.old.example"));
+        begin_mirror_discovery();
+        assert!(!is_mirror_runtime_host("api.old.example"));
+        assert!(!mirror_is_verified());
+        assert_eq!(api_base(), BASE_OFFICIAL);
+    }
+
+    #[test]
     fn mirror_only_accepts_anubis_cookie_headers() {
         assert!(validate_challenge_cookie("").is_ok());
         assert!(validate_challenge_cookie(
@@ -2329,14 +2993,23 @@ mod match_tests {
     }
 
     #[test]
-    fn live_mirror_image_alias_is_rewritten_to_verified_host() {
-        let url = mirror_image_url("https://lain.bangumi.lat/pic/cover/l/test.jpg").unwrap();
+    fn mirror_image_alias_must_stay_under_the_discovered_site() {
+        let _guard = route_test_guard();
+        reset_routes();
+        set_discovered_mirror_for_test(
+            "https://mirror.example",
+            "https://api.mirror.example",
+            "https://lain.mirror.example",
+            false,
+        );
+        let url = mirror_image_url("https://lain.mirror.example/pic/cover/l/test.jpg").unwrap();
         assert_eq!(url.scheme(), "https");
-        assert_eq!(url.host_str(), Some("lain.bangumi.lat"));
+        assert_eq!(url.host_str(), Some("lain.mirror.example"));
         assert_eq!(url.path(), "/pic/cover/l/test.jpg");
-        assert!(mirror_image_url("https://lain.bangumi.lat.evil.test/test.jpg").is_err());
-        assert!(mirror_image_url("https://lain.bangumi.lat:444/test.jpg").is_err());
-        assert!(mirror_image_url("https://lain.bangumi.vip/test.jpg").is_err());
+        assert!(mirror_image_url("https://lain.mirror.example.evil.test/test.jpg").is_err());
+        assert!(mirror_image_url("https://lain.mirror.example:444/test.jpg").is_err());
+        assert!(mirror_image_url("https://lain.other.example/test.jpg").is_err());
+        clear_mirror_verification();
     }
 
     #[test]
@@ -2362,7 +3035,7 @@ mod match_tests {
         assert_eq!(MIRROR_PROBE_SUBJECT_ID, 541285);
         assert_eq!(
             format!("{BASE_MIRROR}/v0/subjects/{MIRROR_PROBE_SUBJECT_ID}"),
-            "https://api.bangumi.lat/v0/subjects/541285"
+            "https://api.bgm.lat/v0/subjects/541285"
         );
     }
 
@@ -2452,7 +3125,7 @@ mod match_tests {
 
     pub(crate) fn reset_routes() {
         set_route_options(false, false);
-        MIRROR.store(false, std::sync::atomic::Ordering::Relaxed);
+        clear_mirror_verification();
     }
 
     #[test]
@@ -2470,6 +3143,12 @@ mod match_tests {
     fn oauth_page_route_switches_only_the_authorization_page() {
         let _guard = route_test_guard();
         reset_routes();
+        set_discovered_mirror_for_test(
+            "https://bgm.lat",
+            "https://api.bgm.lat",
+            "https://lain.bgm.lat",
+            true,
+        );
         MIRROR.store(true, std::sync::atomic::Ordering::Relaxed);
         let callback = "kurako://oauth/callback";
 
@@ -2477,7 +3156,7 @@ mod match_tests {
         assert!(authorize_url("id", callback).starts_with("https://bgm.tv/oauth/authorize"));
 
         set_route_options(true, false);
-        assert!(authorize_url("id", callback).starts_with("https://bangumi.lat/oauth/authorize"));
+        assert!(authorize_url("id", callback).starts_with("https://bgm.lat/oauth/authorize"));
         // Login opt-in must not move collections.
         assert_eq!(collection_base(), BASE_OFFICIAL);
 
@@ -2496,9 +3175,15 @@ mod match_tests {
     fn collection_auth_attaches_bearer_only_to_a_known_host() {
         let _guard = route_test_guard();
         reset_routes();
+        set_discovered_mirror_for_test(
+            "https://bgm.lat",
+            "https://api.bgm.lat",
+            "https://lain.bgm.lat",
+            true,
+        );
         set_token(Some("route-test-token".into()));
         let client = reqwest::Client::new();
-        for host in ["https://api.bangumi.lat", "https://api.bgm.tv"] {
+        for host in ["https://api.bgm.lat", "https://api.bgm.tv"] {
             let request = collection_auth(client.get(format!("{host}/v0/me")))
                 .build()
                 .unwrap();
@@ -2511,7 +3196,7 @@ mod match_tests {
                 "{host} should receive the bearer"
             );
         }
-        let retired = collection_auth(client.get("https://api.bangumi.vip/v0/me"))
+        let retired = collection_auth(client.get("https://api.bangumi.lat/v0/me"))
             .build()
             .unwrap();
         assert!(retired
@@ -2950,11 +3635,11 @@ pub struct PersonalAccessTokenProfile {
 /// Validate a personal access token via `/v0/me`.
 ///
 /// The token goes to exactly one host — the collection route choice
-/// (`api.bgm.tv`, or `api.bangumi.lat` after the explicit collection opt-in)
+/// (`api.bgm.tv`, or the verified Mirrox API after the explicit collection opt-in)
 /// — and is never retried against a second host. Errors are fixed strings:
 /// neither the token nor any response body can reach them.
 pub async fn validate_personal_access_token(token: &str) -> Result<PersonalAccessTokenProfile> {
-    validate_personal_access_token_via(collection_base(), HttpTimeouts::default(), token).await
+    validate_personal_access_token_via(&collection_base(), HttpTimeouts::default(), token).await
 }
 
 /// The injectable variant used by transport tests: the endpoint base and
@@ -3205,6 +3890,12 @@ mod personal_token_tests {
         reset_routes();
         // Default: official API.
         assert_eq!(collection_base(), BASE_OFFICIAL);
+        set_discovered_mirror_for_test(
+            "https://bgm.lat",
+            "https://api.bgm.lat",
+            "https://lain.bgm.lat",
+            true,
+        );
         // The OAuth page flag never moves the account API host.
         MIRROR.store(true, std::sync::atomic::Ordering::Relaxed);
         set_route_options(true, false);
@@ -3432,6 +4123,33 @@ mod mirror_challenge_tests {
 #[cfg(test)]
 mod mirror_live_tests {
     use super::*;
+
+    #[tokio::test]
+    #[ignore = "hits the live mirror; run manually"]
+    async fn live_discovery_finds_current_bgm_endpoints() {
+        let discovery = discover_mirror().await.unwrap();
+        assert_eq!(discovery.site_origin, "https://bgm.lat");
+        assert_eq!(discovery.api_origin, "https://api.bgm.lat");
+        assert_eq!(discovery.api_host, "api.bgm.lat");
+        assert_eq!(discovery.image_host.as_deref(), Some("lain.bgm.lat"));
+        assert!(!discovery.requires_verification);
+    }
+
+    #[tokio::test]
+    #[ignore = "hits the live mirror; run manually"]
+    async fn live_discovery_probes_api_and_image_without_credentials() {
+        let discovery = discover_mirror().await.unwrap();
+        configure_mirror_verification(String::new(), String::new(), USER_AGENT.to_string())
+            .unwrap();
+        let image_url = probe_mirror().await.unwrap();
+        assert_eq!(
+            reqwest::Url::parse(&image_url).unwrap().host_str(),
+            discovery.image_host.as_deref()
+        );
+        probe_mirror_image(image_url).await.unwrap();
+        assert!(mirror_is_verified());
+        clear_mirror_verification();
+    }
 
     #[tokio::test]
     #[ignore = "hits the live mirror; run manually"]

@@ -2,7 +2,6 @@ import 'package:flutter/widgets.dart';
 import 'package:webview_all_linux/webview_all_linux.dart';
 import 'package:webview_platform_interface/webview_platform_interface.dart';
 
-import 'bangumi_mirror.dart';
 import 'bangumi_mirror_web_host.dart';
 
 class LinuxMirrorWebHost implements MirrorWebHost {
@@ -12,6 +11,7 @@ class LinuxMirrorWebHost implements MirrorWebHost {
     required this.onLoadStop,
     required this.onError,
     required this.onNavigationBlocked,
+    required this.allowedHosts,
   }) : _pendingUri = initialUri {
     _controller = LinuxWebViewController(
       const PlatformWebViewControllerCreationParams(),
@@ -23,6 +23,7 @@ class LinuxMirrorWebHost implements MirrorWebHost {
 
   static Future<MirrorWebHost> create({
     required Uri initialUri,
+    required Set<String> allowedHosts,
     required MirrorLoadCallback onLoadStart,
     required MirrorLoadCallback onLoadStop,
     required MirrorLoadErrorCallback onError,
@@ -34,6 +35,7 @@ class LinuxMirrorWebHost implements MirrorWebHost {
       onLoadStop: onLoadStop,
       onError: onError,
       onNavigationBlocked: onNavigationBlocked,
+      allowedHosts: allowedHosts,
     );
     await host._configure();
     return host;
@@ -43,6 +45,7 @@ class LinuxMirrorWebHost implements MirrorWebHost {
   final MirrorLoadCallback onLoadStop;
   final MirrorLoadErrorCallback onError;
   final MirrorNavigationBlockedCallback onNavigationBlocked;
+  final Set<String> allowedHosts;
 
   late final LinuxWebViewController _controller;
   late final LinuxWebViewCookieManager _cookieManager;
@@ -53,9 +56,9 @@ class LinuxMirrorWebHost implements MirrorWebHost {
   @override
   bool get supportsFlutterOverlay => false;
 
-  static bool _isAllowed(Uri uri) {
+  bool _isAllowed(Uri uri) {
     if (uri.scheme != 'https' ||
-        !{bangumiMirrorApiHost, bangumiMirrorImageHost}.contains(uri.host) ||
+        !allowedHosts.contains(uri.host) ||
         uri.userInfo.isNotEmpty ||
         uri.hasPort) {
       return false;

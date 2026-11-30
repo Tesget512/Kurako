@@ -16,7 +16,7 @@ publish_to: 'none' # Remove this line if you wish to publish to pub.dev
 # https://developer.apple.com/library/archive/documentation/General/Reference/InfoPlistKeyReference/Articles/CoreFoundationKeys.html
 # In Windows, build-name is used as the major, minor, and patch parts
 # of the product and file versions while build-number is used as the build suffix.
-version: 1.2.2+8
+version: 1.2.3+9
 
 environment:
   sdk: ^3.13.0
@@ -41,6 +41,7 @@ dependencies:
   # M3 Expressive shapes and the compatibility bridge for vendored packages
   # that still import the legacy SDK material library.
   material_ui: ^1.8.0
+  flutter_markdown_plus: ^1.0.12
 
   # Video player (libmpv, hardware decoding + subtitles)
   media_kit: ^1.2.0

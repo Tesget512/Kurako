@@ -37,14 +37,14 @@ void main() {
   );
 
   test('subject page link follows the reverse proxy switch', () {
-    expect(bangumiMirrorSiteHost, 'bangumi.lat');
+    expect(bangumiMirrorSiteHost, 'bgm.lat');
     expect(
       bangumiSubjectUri(541285, mirror: false).toString(),
       'https://bgm.tv/subject/541285',
     );
     expect(
       bangumiSubjectUri(541285, mirror: true).toString(),
-      'https://bangumi.lat/subject/541285',
+      'https://bgm.lat/subject/541285',
     );
     // The API and image hosts are not the browsable site.
     expect(
@@ -58,21 +58,17 @@ void main() {
   });
 
   test('reverse proxy probe targets subject 541285', () {
-    expect(bangumiMirrorApiProbe, 'https://api.bangumi.lat/v0/subjects/541285');
+    expect(bangumiMirrorApiProbe, 'https://api.bgm.lat/v0/subjects/541285');
   });
 
   test('cover rewrite matches exact URI host and preserves path/query', () {
-    for (final host in [
-      'lain.bgm.tv',
-      'bgmimg.anibt.net',
-      'lain.bangumi.lat',
-    ]) {
+    for (final host in ['lain.bgm.tv', 'bgmimg.anibt.net', 'lain.bgm.lat']) {
       expect(
         normalizeBangumiCoverUrl(
           'http://$host/p.jpg?q=lain.bgm.tv',
           mirror: true,
         ),
-        'https://lain.bangumi.lat/p.jpg?q=lain.bgm.tv',
+        'https://lain.bgm.lat/p.jpg?q=lain.bgm.tv',
       );
       expect(
         normalizeBangumiCoverUrl('https://$host/p.jpg', mirror: false),
@@ -84,7 +80,7 @@ void main() {
       'https://evil.test/lain.bgm.tv/p.jpg',
       'https://user@lain.bgm.tv/p.jpg',
       'https://lain.bgm.tv:444/p.jpg',
-      'https://lain.bangumi.vip/p.jpg',
+      'https://lain.other.example/p.jpg',
       'https://example.test/?url=https://lain.bgm.tv/p.jpg',
     ]) {
       expect(normalizeBangumiCoverUrl(url, mirror: true), url);
@@ -102,33 +98,33 @@ void main() {
           MirrorCookie(
             name: 'account_session',
             value: 'never-store',
-            domain: '.bangumi.lat',
+            domain: '.bgm.lat',
             path: '/',
           ),
           MirrorCookie(
             name: 'techaro.lol-anubis-auth',
             value: 'host-proof',
-            domain: 'api.bangumi.lat',
+            domain: 'api.bgm.lat',
             path: '/',
             httpOnly: true,
           ),
           MirrorCookie(
             name: 'techaro.lol-anubis-auth',
             value: 'other-host',
-            domain: 'lain.bangumi.lat',
+            domain: 'lain.bgm.lat',
             path: '/',
           ),
           MirrorCookie(
             name: 'techaro.lol-anubis-cookie-verification',
             value: 'parent-proof',
-            domain: '.bangumi.lat',
+            domain: '.bgm.lat',
             path: '/',
             expiresAt: 10000,
           ),
           MirrorCookie(
             name: 'techaro.lol-anubis-auth',
             value: 'expired',
-            domain: '.bangumi.lat',
+            domain: '.bgm.lat',
             path: '/',
             expiresAt: 99,
           ),
@@ -145,7 +141,7 @@ void main() {
         'techaro.lol-anubis-auth=host-proof; techaro.lol-anubis-cookie-verification=parent-proof',
       );
       expect(proof.expiresAt, 10000);
-      expect(proof.host, 'api.bangumi.lat');
+      expect(proof.host, 'api.bgm.lat');
     },
   );
 
@@ -157,13 +153,13 @@ void main() {
         MirrorCookie(
           name: 'techaro.lol-anubis-auth-8702d140',
           value: 'auth-proof',
-          domain: 'bangumi.lat',
+          domain: 'bgm.lat',
           path: '/',
         ),
         MirrorCookie(
           name: 'techaro.lol-anubis-cookie-verification-0a1b2c3d',
           value: 'challenge-proof',
-          domain: '.bangumi.lat',
+          domain: '.bgm.lat',
           path: '/',
         ),
       ],
@@ -190,13 +186,13 @@ void main() {
 
   test('older Android missing metadata stays scoped to queried host', () {
     final proof = collectBangumiMirrorProof(
-      queriedUri: Uri.parse('https://lain.bangumi.lat/cover.jpg'),
+      queriedUri: Uri.parse('https://lain.bgm.lat/cover.jpg'),
       userAgent: 'Browser-UA',
       cookies: [
         MirrorCookie(name: 'techaro.lol-anubis-auth', value: 'native-only'),
       ],
     );
-    expect(proof.host, 'lain.bangumi.lat');
+    expect(proof.host, 'lain.bgm.lat');
     expect(proof.cookie, 'techaro.lol-anubis-auth=native-only');
     expect(
       () => collectBangumiMirrorProof(
@@ -241,14 +237,22 @@ void main() {
     Future<void> Function()? imageProbe,
   }) async {
     const api = BangumiMirrorHostProof(
-      host: 'api.bangumi.lat',
+      host: 'api.bgm.lat',
       cookie: 'techaro.lol-anubis-auth=api',
       userAgent: 'Browser-UA',
     );
     const image = BangumiMirrorHostProof(
-      host: 'lain.bangumi.lat',
+      host: 'lain.bgm.lat',
       cookie: 'techaro.lol-anubis-auth=image',
       userAgent: 'Browser-UA',
+    );
+    const discovery = BangumiMirrorDiscovery(
+      siteOrigin: 'https://bgm.lat',
+      apiOrigin: 'https://api.bgm.lat',
+      apiHost: 'api.bgm.lat',
+      imageUrl: 'https://lain.bgm.lat/cover.jpg',
+      imageHost: 'lain.bgm.lat',
+      requiresVerification: false,
     );
     SharedPreferences.setMockInitialValues({
       'bangumi_mirror': true,
@@ -261,6 +265,10 @@ void main() {
     final prefs = await SharedPreferences.getInstance();
     return BangumiMirrorService.withPreferences(prefs)..bindBackend(
       BangumiMirrorBackend(
+        discover: () async {
+          calls.add('discover');
+          return discovery;
+        },
         configure:
             ({
               required apiCookie,
@@ -274,7 +282,7 @@ void main() {
             },
         probeApi: () async {
           calls.add('api');
-          return 'https://lain.bangumi.lat/cover.jpg';
+          return 'https://lain.bgm.lat/cover.jpg';
         },
         probeImage: (_) async {
           calls.add('image');
@@ -297,13 +305,14 @@ void main() {
     expect(await s.restore(requestedEnabled: true), true);
     expect(calls, [
       'enabled=false',
+      'discover',
       'configure',
       'api',
       'image',
       'enabled=true',
     ]);
     expect(
-      s.headersForCover('https://lain.bangumi.lat/a.jpg')['Cookie'],
+      s.headersForCover('https://lain.bgm.lat/a.jpg')['Cookie'],
       'techaro.lol-anubis-auth=image',
     );
     expect(
@@ -312,17 +321,17 @@ void main() {
     );
     expect(
       s
-          .headersForCover('https://lain.bangumi.lat.evil.test/a.jpg')
+          .headersForCover('https://lain.bgm.lat.evil.test/a.jpg')
           .containsKey('Cookie'),
       false,
     );
     expect(
-      s.headersForCover('http://lain.bangumi.lat/a.jpg').containsKey('Cookie'),
+      s.headersForCover('http://lain.bgm.lat/a.jpg').containsKey('Cookie'),
       false,
     );
     expect(
       s
-          .headersForCover('https://user@lain.bangumi.lat/a.jpg')
+          .headersForCover('https://user@lain.bgm.lat/a.jpg')
           .containsKey('Cookie'),
       false,
     );
@@ -395,8 +404,20 @@ void main() {
   }) async {
     SharedPreferences.setMockInitialValues({'bangumi_mirror': false});
     final prefs = await SharedPreferences.getInstance();
+    const discovery = BangumiMirrorDiscovery(
+      siteOrigin: 'https://bgm.lat',
+      apiOrigin: 'https://api.bgm.lat',
+      apiHost: 'api.bgm.lat',
+      imageUrl: 'https://lain.bgm.lat/cover.jpg',
+      imageHost: 'lain.bgm.lat',
+      requiresVerification: false,
+    );
     return BangumiMirrorService.withPreferences(prefs)..bindBackend(
       BangumiMirrorBackend(
+        discover: () async {
+          calls.add('discover');
+          return discovery;
+        },
         configure:
             ({
               required apiCookie,
@@ -412,7 +433,7 @@ void main() {
         probeApi: () async {
           calls.add('api');
           if (failApi) throw Exception('challenge-served');
-          return 'https://lain.bangumi.lat/cover.jpg';
+          return 'https://lain.bgm.lat/cover.jpg';
         },
         probeImage: (_) async {
           calls.add('image');
@@ -433,6 +454,7 @@ void main() {
     expect(calls, [
       'enabled=false',
       'clear',
+      'discover',
       'configure',
       'api',
       'image',
@@ -443,7 +465,7 @@ void main() {
     expect(prefs.getBool('bangumi_mirror'), true);
     // The stored proof round-trips with no cookie, so a later restore works.
     final stored = prefs.getString(BangumiMirrorService.proofPreferenceKey)!;
-    expect(stored, contains('api.bangumi.lat'));
+    expect(stored, contains('api.bgm.lat'));
     expect(stored, contains(kBangumiMirrorDirectUserAgent));
     s.dispose();
   });
@@ -476,6 +498,139 @@ void main() {
     expect(proof.valid, true);
     expect(isAllowedAnubisCookieHeader(proof.cookie), true);
   });
+
+  test('dynamic proofs accept only the exact discovered host set', () {
+    const proof = BangumiMirrorHostProof(
+      host: 'api.mirror.example',
+      cookie: '',
+      userAgent: kBangumiMirrorDirectUserAgent,
+    );
+    expect(proof.validForHosts({'api.mirror.example'}), true);
+    expect(proof.validForHosts({'api.mirror.example.evil.test'}), false);
+    expect(proof.valid, false);
+  });
+
+  test(
+    'restore replaces an old direct proof after discovering new hosts',
+    () async {
+      final calls = <String>[];
+      SharedPreferences.setMockInitialValues({
+        'bangumi_mirror': true,
+        BangumiMirrorService.proofPreferenceKey: jsonEncode({
+          'api': const BangumiMirrorHostProof(
+            host: 'api.bangumi.lat',
+            cookie: '',
+            userAgent: kBangumiMirrorDirectUserAgent,
+          ).toJson(),
+          'image': const BangumiMirrorHostProof(
+            host: 'lain.bangumi.lat',
+            cookie: '',
+            userAgent: kBangumiMirrorDirectUserAgent,
+          ).toJson(),
+        }),
+      });
+      final prefs = await SharedPreferences.getInstance();
+      final service = BangumiMirrorService.withPreferences(prefs)
+        ..bindBackend(
+          BangumiMirrorBackend(
+            discover: () async => const BangumiMirrorDiscovery(
+              siteOrigin: 'https://mirror.example',
+              apiOrigin: 'https://api.mirror.example',
+              apiHost: 'api.mirror.example',
+              imageUrl: 'https://lain.mirror.example/cover.jpg',
+              imageHost: 'lain.mirror.example',
+              requiresVerification: false,
+            ),
+            configure:
+                ({
+                  required apiCookie,
+                  required imageCookie,
+                  required userAgent,
+                }) async {
+                  expect(apiCookie, '');
+                  expect(imageCookie, '');
+                  calls.add('configure');
+                },
+            probeApi: () async {
+              calls.add('api');
+              return 'https://lain.mirror.example/cover.jpg';
+            },
+            probeImage: (_) async => calls.add('image'),
+            setEnabled: (enabled) async => calls.add('enabled=$enabled'),
+            clear: () async => calls.add('clear'),
+          ),
+        );
+
+      expect(await service.restore(requestedEnabled: true), true);
+      expect(service.apiHost, 'api.mirror.example');
+      expect(service.imageHost, 'lain.mirror.example');
+      expect(calls, [
+        'enabled=false',
+        'configure',
+        'api',
+        'image',
+        'enabled=true',
+      ]);
+      final stored = prefs.getString(BangumiMirrorService.proofPreferenceKey)!;
+      expect(stored, contains('api.mirror.example'));
+      expect(stored, isNot(contains('api.bangumi.lat')));
+      service.dispose();
+    },
+  );
+
+  test(
+    'changed host requiring a challenge never receives old cookies',
+    () async {
+      var configured = false;
+      SharedPreferences.setMockInitialValues({
+        'bangumi_mirror': true,
+        BangumiMirrorService.proofPreferenceKey: jsonEncode({
+          'api': const BangumiMirrorHostProof(
+            host: 'api.bangumi.lat',
+            cookie: 'techaro.lol-anubis-auth=old',
+            userAgent: 'Browser-UA',
+          ).toJson(),
+          'image': const BangumiMirrorHostProof(
+            host: 'lain.bangumi.lat',
+            cookie: 'techaro.lol-anubis-auth=old-image',
+            userAgent: 'Browser-UA',
+          ).toJson(),
+        }),
+      });
+      final prefs = await SharedPreferences.getInstance();
+      final service = BangumiMirrorService.withPreferences(prefs)
+        ..bindBackend(
+          BangumiMirrorBackend(
+            discover: () async => const BangumiMirrorDiscovery(
+              siteOrigin: 'https://mirror.example',
+              apiOrigin: 'https://api.mirror.example',
+              apiHost: 'api.mirror.example',
+              imageUrl: null,
+              imageHost: null,
+              requiresVerification: true,
+            ),
+            configure:
+                ({
+                  required apiCookie,
+                  required imageCookie,
+                  required userAgent,
+                }) async {
+                  configured = true;
+                },
+            probeApi: () async =>
+                throw StateError('must not probe with old proof'),
+            probeImage: (_) async {},
+            setEnabled: (_) async {},
+            clear: () async {},
+          ),
+        );
+
+      expect(await service.restore(requestedEnabled: true), false);
+      expect(configured, false);
+      expect(service.message, contains('请重新验证'));
+      service.dispose();
+    },
+  );
 
   test('challenge detection matches the real Anubis page only', () {
     // The live challenge page contains these markers.

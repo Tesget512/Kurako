@@ -53,7 +53,11 @@ class CoverRepository {
           while (_warmQueue.isNotEmpty) {
             final raw = _warmQueue.first;
             _warmQueue.remove(raw);
-            final url = normalizeBangumiCoverUrl(raw, mirror: service.enabled);
+            final url = normalizeBangumiCoverUrl(
+              raw,
+              mirror: service.enabled,
+              mirrorHost: service.imageHost,
+            );
             try {
               await load(url, service.headersForCover(url));
             } catch (_) {}
@@ -228,7 +232,11 @@ class CoverRepository {
   static Future<Uint8List?> _legacyLookup(String identity) async {
     final aliases = {
       identity,
-      normalizeBangumiCoverUrl(identity, mirror: true),
+      normalizeBangumiCoverUrl(
+        identity,
+        mirror: true,
+        mirrorHost: BangumiMirrorService.instance.imageHost,
+      ),
     };
     final support = await getApplicationSupportDirectory();
     for (final alias in aliases) {
@@ -254,7 +262,8 @@ class CoverRepository {
     Uri uri,
     Map<String, String> headers,
   ) async {
-    const hosts = {'lain.bgm.tv', 'bgmimg.anibt.net', bangumiMirrorImageHost};
+    final mirrorHost = BangumiMirrorService.instance.imageHost;
+    final hosts = {'lain.bgm.tv', 'bgmimg.anibt.net', mirrorHost};
     if (uri.scheme != 'https' ||
         !hosts.contains(uri.host) ||
         uri.hasPort ||
@@ -273,7 +282,7 @@ class CoverRepository {
           final response = await request.close();
           if ({301, 302, 303, 307, 308}.contains(response.statusCode)) {
             final location = response.headers.value(HttpHeaders.locationHeader);
-            if (uri.host == bangumiMirrorImageHost || location == null) {
+            if (uri.host == mirrorHost || location == null) {
               throw const CoverLoadException();
             }
             final next = target.resolve(location);

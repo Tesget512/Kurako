@@ -32,12 +32,13 @@ BangumiMirrorHostProof collectBangumiMirrorProof({
   required Uri queriedUri,
   required String userAgent,
   required List<MirrorCookie> cookies,
+  Set<String> allowedHosts = const {
+    bangumiMirrorApiHost,
+    bangumiMirrorImageHost,
+  },
   int? nowMilliseconds,
 }) {
-  if (!{
-        bangumiMirrorApiHost,
-        bangumiMirrorImageHost,
-      }.contains(queriedUri.host) ||
+  if (!allowedHosts.contains(queriedUri.host) ||
       queriedUri.scheme != 'https' ||
       queriedUri.userInfo.isNotEmpty ||
       queriedUri.hasPort) {
@@ -97,6 +98,8 @@ class BangumiMirrorVerificationPage extends StatefulWidget {
   final Future<void> Function(BangumiMirrorHostProof image, String imageUrl)
   onImageProof;
   final MirrorWebHostFactory? hostFactory;
+  final Uri? apiProbeUri;
+  final Set<String> allowedHosts;
   final Duration loadTimeout;
 
   const BangumiMirrorVerificationPage({
@@ -104,6 +107,8 @@ class BangumiMirrorVerificationPage extends StatefulWidget {
     required this.onApiProof,
     required this.onImageProof,
     this.hostFactory,
+    this.apiProbeUri,
+    this.allowedHosts = const {bangumiMirrorApiHost, bangumiMirrorImageHost},
     this.loadTimeout = const Duration(seconds: 20),
   });
 
@@ -116,8 +121,9 @@ class _BangumiMirrorVerificationPageState
     extends State<BangumiMirrorVerificationPage> {
   MirrorWebHost? _host;
   late final Future<MirrorWebHost> _initialization;
+  late final Set<String> _allowedHosts;
   Timer? _loadWatchdog;
-  String _url = bangumiMirrorApiProbe;
+  late String _url;
   String? _apiUserAgent;
   String? _loadError;
   String? _actionError;
@@ -132,6 +138,8 @@ class _BangumiMirrorVerificationPageState
   @override
   void initState() {
     super.initState();
+    _allowedHosts = {...widget.allowedHosts};
+    _url = (widget.apiProbeUri ?? Uri.parse(bangumiMirrorApiProbe)).toString();
     _initialization = _initialize();
   }
 
@@ -143,6 +151,7 @@ class _BangumiMirrorVerificationPageState
       onLoadStop: _onLoadStop,
       onError: _onHostError,
       onNavigationBlocked: _onNavigationBlocked,
+      allowedHosts: _allowedHosts,
     );
     if (_disposed) {
       await host.dispose();
@@ -252,7 +261,7 @@ class _BangumiMirrorVerificationPageState
     if (!mounted ||
         _disposed ||
         _imageStage ||
-        current?.host != bangumiMirrorApiHost) {
+        current?.host != Uri.parse(_url).host) {
       return;
     }
     final text = await host.pageTextValue();
@@ -311,6 +320,7 @@ class _BangumiMirrorVerificationPageState
         queriedUri: expected,
         userAgent: uaValue,
         cookies: cookies,
+        allowedHosts: _allowedHosts,
       );
       if (_imageStage) {
         await widget.onImageProof(proof, _url);
@@ -319,11 +329,12 @@ class _BangumiMirrorVerificationPageState
         final imageUrl = await widget.onApiProof(proof);
         final uri = Uri.tryParse(imageUrl);
         if (uri?.scheme != 'https' ||
-            uri?.host != bangumiMirrorImageHost ||
+            uri?.host.isEmpty == true ||
             uri!.userInfo.isNotEmpty ||
             uri.hasPort) {
           throw const BangumiMirrorException('API 未返回可验证的反向代理封面地址，未开启反向代理。');
         }
+        _allowedHosts.add(uri.host);
         if (!mounted) return;
         setState(() {
           _apiUserAgent = uaValue;

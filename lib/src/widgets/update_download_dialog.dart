@@ -100,6 +100,8 @@ class UpdateDownloadNotifier extends Notifier<UpdateDownloadState> {
             ? '已取消下载。'
             : error is FormatException
             ? error.message
+            : error is FileSystemException
+            ? '无法写入更新下载目录，请检查磁盘空间或应用权限。'
             : '下载失败，请检查网络或代理后重试。',
       );
     } finally {

@@ -14,11 +14,13 @@ class FlutterInAppWebViewMirrorHost implements MirrorWebHost {
     required this.onLoadStop,
     required this.onError,
     required this.onNavigationBlocked,
+    required this.allowedHosts,
     this.environment,
   }) : _pendingUri = initialUri;
 
   static Future<MirrorWebHost> create({
     required Uri initialUri,
+    required Set<String> allowedHosts,
     required MirrorLoadCallback onLoadStart,
     required MirrorLoadCallback onLoadStop,
     required MirrorLoadErrorCallback onError,
@@ -40,6 +42,7 @@ class FlutterInAppWebViewMirrorHost implements MirrorWebHost {
       onLoadStop: onLoadStop,
       onError: onError,
       onNavigationBlocked: onNavigationBlocked,
+      allowedHosts: allowedHosts,
       environment: environment,
     );
   }
@@ -49,6 +52,7 @@ class FlutterInAppWebViewMirrorHost implements MirrorWebHost {
   final MirrorLoadErrorCallback onError;
   final MirrorNavigationBlockedCallback onNavigationBlocked;
   final WebViewEnvironment? environment;
+  final Set<String> allowedHosts;
 
   InAppWebViewController? _controller;
   Uri? _pendingUri;
@@ -58,9 +62,9 @@ class FlutterInAppWebViewMirrorHost implements MirrorWebHost {
   @override
   bool get supportsFlutterOverlay => true;
 
-  static bool _isAllowed(Uri uri) {
+  bool _isAllowed(Uri uri) {
     if (uri.scheme != 'https' ||
-        !{bangumiMirrorApiHost, bangumiMirrorImageHost}.contains(uri.host) ||
+        !allowedHosts.contains(uri.host) ||
         uri.userInfo.isNotEmpty ||
         uri.hasPort) {
       return false;

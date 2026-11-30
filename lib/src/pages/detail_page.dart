@@ -479,6 +479,7 @@ class _DetailPageState extends ConsumerState<DetailPage> {
     final uri = bangumiSubjectUri(
       subjectId,
       mirror: ref.read(bangumiMirrorProvider),
+      siteHost: BangumiMirrorService.instance.siteHost,
     );
     await launchUrl(uri, mode: LaunchMode.externalApplication);
   }

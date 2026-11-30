@@ -3,6 +3,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../state/update_provider.dart';
 import 'update_download_dialog.dart';
+import 'update_notes_markdown.dart';
 
 final updateNavigatorKey = GlobalKey<NavigatorState>();
 
@@ -44,11 +45,9 @@ class _UpdateBannerHostState extends ConsumerState<UpdateBannerHost> {
           content: SizedBox(
             width: 480,
             child: SingleChildScrollView(
-              child: SelectableText(
-                release.notes?.trim().isNotEmpty == true
-                    ? release.notes!
-                    : '暂时无法读取更新内容，可前往发布页面查看。',
-              ),
+              child: release.notes?.trim().isNotEmpty == true
+                  ? UpdateNotesMarkdown(data: release.notes!)
+                  : const SelectableText('暂时无法读取更新内容，可前往发布页面查看。'),
             ),
           ),
           actions: [

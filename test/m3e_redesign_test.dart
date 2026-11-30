@@ -1247,6 +1247,14 @@ void main() {
   setUpAll(() async {
     BangumiMirrorService.instance.bindBackend(
       BangumiMirrorBackend(
+        discover: () async => const BangumiMirrorDiscovery(
+          siteOrigin: 'https://bgm.lat',
+          apiOrigin: 'https://api.bgm.lat',
+          apiHost: 'api.bgm.lat',
+          imageUrl: null,
+          imageHost: null,
+          requiresVerification: true,
+        ),
         configure: ({
           required apiCookie,
           required imageCookie,

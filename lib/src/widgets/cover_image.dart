@@ -54,7 +54,11 @@ class CoverImage extends ConsumerWidget {
     }
     final service = BangumiMirrorService.instance;
     final mirror = ref.watch(bangumiMirrorStatusProvider).enabled;
-    final selected = normalizeBangumiCoverUrl(raw, mirror: mirror);
+    final selected = normalizeBangumiCoverUrl(
+      raw,
+      mirror: mirror,
+      mirrorHost: BangumiMirrorService.instance.imageHost,
+    );
     return _RepositoryCover(
       key: ValueKey(coverIdentity(raw)),
       repository: ref.watch(coverRepositoryProvider),
@@ -183,7 +187,8 @@ class _RepositoryCoverState extends State<_RepositoryCover> {
           },
           onError: (Object error) {
             if (!mounted || generation != _generation) return;
-            if (Uri.tryParse(url)?.host == bangumiMirrorImageHost) {
+            if (Uri.tryParse(url)?.host ==
+                BangumiMirrorService.instance.imageHost) {
               BangumiMirrorService.instance.reportCoverFailure();
             }
             setState(() => _failed = true);

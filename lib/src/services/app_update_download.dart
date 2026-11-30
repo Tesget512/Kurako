@@ -39,11 +39,28 @@ const _trustedDownloadHosts = {
   'objects.githubusercontent.com',
 };
 
+const _updateDownloadCdnPrefixes = [
+  'https://ghfast.top',
+  'https://gh-proxy.com',
+];
+
+List<Uri> updateDownloadCandidateUris(AppUpdateAsset asset) => [
+  for (final prefix in _updateDownloadCdnPrefixes)
+    Uri.parse('$prefix/${asset.url}'),
+  Uri.parse(asset.url),
+];
+
 bool isTrustedUpdateRedirect(Uri uri) =>
     uri.scheme == 'https' &&
     uri.userInfo.isEmpty &&
     !uri.hasPort &&
     _trustedDownloadHosts.contains(uri.host);
+
+bool _isTrustedUpdateRedirectForLine(Uri uri, String initialHost) =>
+    uri.scheme == 'https' &&
+    uri.userInfo.isEmpty &&
+    !uri.hasPort &&
+    (uri.host == initialHost || _trustedDownloadHosts.contains(uri.host));
 
 /// Downloads one release asset to a user-visible update directory.
 ///
@@ -88,7 +105,6 @@ class AppUpdateDownloader {
     final work = await dir.createTemp('.download-');
     final temporary = File(p.join(work.path, '${asset.name}.part'));
     HttpClient? client;
-    IOSink? sink;
     try {
       operation.check();
       final transport = clientFactory();
@@ -99,83 +115,30 @@ class AppUpdateDownloader {
       // decompress a gzip-encoded response.
       transport.autoUncompress = false;
 
-      var uri = Uri.parse(asset.url);
-      HttpClientResponse? response;
-      for (var redirects = 0; redirects <= 5; redirects++) {
+      Object? lastError;
+      var downloaded = false;
+      for (final candidate in updateDownloadCandidateUris(asset)) {
         operation.check();
-        final request = await transport
-            .getUrl(uri)
-            .timeout(const Duration(seconds: 30));
-        request.followRedirects = false;
-        request.headers.set(
-          HttpHeaders.userAgentHeader,
-          'Kurako-update-download (https://github.com/Tesget512/Kurako)',
-        );
-        request.headers.set(
-          HttpHeaders.acceptHeader,
-          'application/octet-stream',
-        );
-        final result = await request.close().timeout(
-          const Duration(seconds: 30),
-        );
-        if (const [301, 302, 303, 307, 308].contains(result.statusCode)) {
-          final location = result.headers.value(HttpHeaders.locationHeader);
-          if (location == null) throw const FormatException('下载跳转地址缺失');
-          final next = uri.resolve(location);
-          if (!isTrustedUpdateRedirect(next)) {
-            throw const FormatException('下载跳转地址不受信任');
-          }
-          // Drain the redirect body before issuing the next request.
-          await result.drain<void>();
-          uri = next;
-          continue;
+        try {
+          await _downloadCandidate(
+            transport: transport,
+            candidate: candidate,
+            asset: asset,
+            temporary: temporary,
+            operation: operation,
+            onProgress: onProgress,
+          );
+          downloaded = true;
+          break;
+        } on UpdateDownloadCancelled {
+          rethrow;
+        } catch (error) {
+          lastError = error;
         }
-        response = result;
-        break;
       }
-      if (response == null || response.statusCode != HttpStatus.ok) {
+      if (!downloaded) {
+        if (lastError != null) throw lastError;
         throw const HttpException('更新包下载失败');
-      }
-      // When the metadata source did not publish a size, fall back to the
-      // response's own Content-Length so the transfer is still bounded and
-      // completeness is still checked.
-      final declared = asset.sizeKnown ? asset.size : response.contentLength;
-      if (declared <= 0) {
-        throw const FormatException('无法确定更新包大小，请稍后重试');
-      }
-      if (asset.sizeKnown &&
-          response.contentLength >= 0 &&
-          response.contentLength != declared) {
-        throw const FormatException('更新包大小与发布信息不符');
-      }
-
-      sink = temporary.openWrite();
-      var received = 0;
-      onProgress(0, declared);
-      // A per-chunk idle timeout catches a stalled transfer without capping
-      // the total time a large package may legitimately take.
-      await for (final chunk in response.timeout(const Duration(seconds: 30))) {
-        operation.check();
-        received += chunk.length;
-        if (received > declared) {
-          throw const FormatException('更新包超过发布大小');
-        }
-        sink.add(chunk);
-        await sink.flush();
-        onProgress(received, declared);
-      }
-      await sink.close();
-      sink = null;
-      operation.check();
-      if (received != declared) {
-        throw const FormatException('更新包下载不完整');
-      }
-      if (asset.digest != null) {
-        final actual = await sha256.bind(temporary.openRead()).first;
-        operation.check();
-        if ('sha256:$actual' != asset.digest!.toLowerCase()) {
-          throw const FormatException('更新包完整性校验失败，请重新下载');
-        }
       }
 
       var path = p.join(dir.path, asset.name);
@@ -197,9 +160,86 @@ class AppUpdateDownloader {
       client?.close(force: true);
       operation._client = null;
       try {
-        await sink?.close();
-      } finally {
         if (await work.exists()) await work.delete(recursive: true);
+      } catch (_) {}
+    }
+  }
+
+  Future<void> _downloadCandidate({
+    required HttpClient transport,
+    required Uri candidate,
+    required AppUpdateAsset asset,
+    required File temporary,
+    required UpdateDownloadOperation operation,
+    required void Function(int received, int total) onProgress,
+  }) async {
+    var uri = candidate;
+    HttpClientResponse? response;
+    for (var redirects = 0; redirects <= 5; redirects++) {
+      operation.check();
+      final request = await transport
+          .getUrl(uri)
+          .timeout(const Duration(seconds: 30));
+      request.followRedirects = false;
+      request.headers.set(
+        HttpHeaders.userAgentHeader,
+        'Kurako-update-download (https://github.com/Tesget512/Kurako)',
+      );
+      request.headers.set(HttpHeaders.acceptHeader, 'application/octet-stream');
+      final result = await request.close().timeout(const Duration(seconds: 30));
+      if (const [301, 302, 303, 307, 308].contains(result.statusCode)) {
+        final location = result.headers.value(HttpHeaders.locationHeader);
+        if (location == null) throw const FormatException('下载跳转地址缺失');
+        final next = uri.resolve(location);
+        if (!_isTrustedUpdateRedirectForLine(next, candidate.host)) {
+          throw const FormatException('下载跳转地址不受信任');
+        }
+        await result.drain<void>();
+        uri = next;
+        continue;
+      }
+      response = result;
+      break;
+    }
+    if (response == null || response.statusCode != HttpStatus.ok) {
+      throw const HttpException('更新包下载失败');
+    }
+    final declared = asset.sizeKnown ? asset.size : response.contentLength;
+    if (declared <= 0) {
+      throw const FormatException('无法确定更新包大小，请稍后重试');
+    }
+    if (asset.sizeKnown &&
+        response.contentLength >= 0 &&
+        response.contentLength != declared) {
+      throw const FormatException('更新包大小与发布信息不符');
+    }
+
+    final sink = temporary.openWrite(mode: FileMode.write);
+    var received = 0;
+    try {
+      onProgress(0, declared);
+      await for (final chunk in response.timeout(const Duration(seconds: 30))) {
+        operation.check();
+        received += chunk.length;
+        if (received > declared) {
+          throw const FormatException('更新包超过发布大小');
+        }
+        sink.add(chunk);
+        await sink.flush();
+        onProgress(received, declared);
+      }
+    } finally {
+      await sink.close();
+    }
+    operation.check();
+    if (received != declared) {
+      throw const FormatException('更新包下载不完整');
+    }
+    if (asset.digest != null) {
+      final actual = await sha256.bind(temporary.openRead()).first;
+      operation.check();
+      if ('sha256:$actual' != asset.digest!.toLowerCase()) {
+        throw const FormatException('更新包完整性校验失败，请重新下载');
       }
     }
   }
